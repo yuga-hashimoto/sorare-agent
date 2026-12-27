@@ -1,0 +1,15 @@
+services:
+  sorare-watcher:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    env_file:
+      - ../../.env
+    environment:
+      SORARE_MODE: paper
+    volumes:
+      - ../../data:/app/data
+      - ../../logs:/app/logs
+      - ../../reports:/app/reports
+      - ../../STOP:/app/STOP:ro
+    restart: unless-stopped

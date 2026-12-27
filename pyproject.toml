@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sorare-agent"
+version = "0.1.0"
+description = "Autonomous trading and gameplay AI agent platform for Sorare Football (Limited-first, paper-first, Antigravity-native)."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "base58>=2.1.1",
+    "cryptography>=42.0.0",
+    "eth-abi>=5.1.0",
+    "eth-account>=0.13.0",
+    "httpx>=0.27.0",
+    "mcp>=1.2.0",
+    "pydantic>=2.7.0",
+    "python-dotenv>=1.0.1",
+    "scipy>=1.13.0",
+    "websockets>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.7",
+]
+
+[project.scripts]
+sorare-agent = "sorare_agent.cli:main"
+sorare-mcp-read = "sorare_agent.mcp_servers.read_server:main"
+sorare-mcp-exec = "sorare_agent.mcp_servers.exec_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

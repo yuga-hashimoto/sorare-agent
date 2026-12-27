@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sorare-read": {
+      "command": ".venv/bin/sorare-mcp-read",
+      "args": [],
+      "env": {
+        "SORARE_MODE": "paper"
+      }
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "sorare-safety-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "view_file|run_command|write_to_file|replace_file_content|.*sorare-exec.*|.*submit_trade_intent.*|.*approve_pending_intent.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/safety_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

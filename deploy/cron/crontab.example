@@ -1,0 +1,11 @@
+# Sorare Agent scheduled jobs (adjust /ABSOLUTE/PATH/TO/REPO)
+# Always verify SORARE_MODE=paper in .env during initial validation!
+
+# Market scan every 30 minutes
+*/30 * * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent scan --limit 25 >> logs/cron_scan.log 2>&1
+
+# Daily paper/trading & inventory report at 08:00 local time
+0 8 * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent report daily >> logs/cron_report.log 2>&1
+
+# Weekly trade review & Gameweek report every Monday at 09:00 local time
+0 9 * * 1 cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent report weekly >> logs/cron_report.log 2>&1

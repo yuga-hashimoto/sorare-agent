@@ -1,0 +1,50 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*keypair*.json
+secrets/
+
+# Kill switch & runtime data
+STOP
+data/
+reports/
+logs/
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
+
+# Large generated GraphQL schema (tracked via schema/schema.sha256)
+schema/schema.graphql
+schema/schema_headers.txt
+
+# Python & tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Home directory dotfiles (if repo root is $HOME)
+.android/
+.bash_history
+.bash_logout
+.bashrc
+.cache/
+.config/
+.gemini/
+.gradle/
+.local/
+.npm/
+.profile
+.ssh/
+.wget-hsts
+upload/

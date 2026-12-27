@@ -1,0 +1,149 @@
+"""Execution MCP server (`sorare-exec`, stdio) — disabled by default via plugin manifest.
+
+Enforces deterministic HardGuardrails, 3-mode separation (paper / approval / auto double lock),
+and NEVER exposes raw private keys or tokens.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer as _BaseMCP
+except ImportError:  # pragma: no cover - fallback for mcp v1
+    from mcp.server.fastmcp import FastMCP as _BaseMCP  # type: ignore
+
+from sorare_agent.config import AgentConfig, ExecutionMode
+from sorare_agent.context.base import parse_llm_signal_json
+from sorare_agent.execution.executor import OrderExecutor
+from sorare_agent.models import Rarity, SupportedCurrency, TradeAction, TradeIntent
+from sorare_agent.safety.audit import AuditLogger
+from sorare_agent.safety.guardrails import HardGuardrails
+from sorare_agent.secrets import redact_secrets
+from sorare_agent.storage.db import Database
+from sorare_agent.trading.paper_broker import PaperBroker
+
+mcp = _BaseMCP("sorare-exec")
+
+
+def _safe_json(data: Any) -> str:
+    return redact_secrets(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+
+
+def _build_runtime() -> tuple[AgentConfig, Database, AuditLogger, OrderExecutor]:
+    cfg = AgentConfig.from_env()
+    db = Database(cfg.db_path)
+    audit = AuditLogger(db, cfg.audit_log_path)
+    guardrails = HardGuardrails(cfg, db, audit)
+    broker = PaperBroker(cfg, db, guardrails, audit)
+    executor = OrderExecutor(cfg, db, guardrails, audit, broker)
+    return cfg, db, audit, executor
+
+
+@mcp.tool()
+def record_news_signal(
+    player_slug: str,
+    confidence: float,
+    catalyst_type: str,
+    horizon_days: int,
+    summary: str,
+    price_impact_pct: float = 0.0,
+    score_impact_pts: float = 0.0,
+    source_url: str = "",
+) -> str:
+    """Persist a validated structured news/catalyst signal extracted from external research."""
+    cfg, db, audit, _ = _build_runtime()
+    signal = parse_llm_signal_json(
+        {
+            "player_slug": player_slug,
+            "confidence": confidence,
+            "catalyst_type": catalyst_type,
+            "horizon_days": horizon_days,
+            "price_impact_pct": price_impact_pct,
+            "score_impact_pts": score_impact_pts,
+            "summary": summary,
+            "source_url": source_url,
+        }
+    )
+    db.record_news_signal(signal)
+    audit.log("news_signal_recorded", cfg.mode.value, "sorare-exec", "recorded", signal.model_dump())
+    return _safe_json({"recorded": True, "signal": signal.model_dump()})
+
+
+@mcp.tool()
+async def submit_trade_intent(
+    action: str,
+    card_slug: str,
+    player_slug: str,
+    price_eur: float,
+    market_median_eur: float,
+    market_floor_eur: float,
+    reason: str,
+    rarity: str = "limited",
+    asset_id: str = "",
+    club_slug: str = "unknown",
+    league_slug: str = "unknown",
+    expected_profit_eur: float = 0.0,
+    expected_roi: float = 0.0,
+    fee_eur: float = 0.0,
+    offer_id: str | None = None,
+    auction_id: str | None = None,
+) -> str:
+    """Submit a structured TradeIntent JSON through HardGuardrails.
+
+    In MODE=paper: executes simulated paper trade only.
+    In MODE=approval: stages pending approval only (human_approved=False).
+    In MODE=auto: executes only if double-lock and all guardrails pass.
+    """
+    _, _, _, executor = _build_runtime()
+    intent = TradeIntent(
+        action=TradeAction(action.upper()),
+        card_slug=card_slug,
+        asset_id=asset_id,
+        player_slug=player_slug,
+        club_slug=club_slug,
+        league_slug=league_slug,
+        rarity=Rarity(rarity.lower()),
+        price_eur=price_eur,
+        currency=SupportedCurrency.EUR,
+        market_median_eur=market_median_eur,
+        market_floor_eur=market_floor_eur,
+        expected_profit_eur=expected_profit_eur,
+        expected_roi=expected_roi,
+        fee_eur=fee_eur,
+        offer_id=offer_id,
+        auction_id=auction_id,
+        reason=reason,
+    )
+    res = await executor.process_intent(intent, human_approved=False, actor="mcp:sorare-exec")
+    return _safe_json(res)
+
+
+@mcp.tool()
+def trigger_kill_switch(reason: str = "Manual emergency stop via MCP") -> str:
+    """Create the STOP kill-switch file immediately halting all writes and live sends."""
+    cfg, _, audit, _ = _build_runtime()
+    cfg.kill_switch_file.write_text(f"STOPPED: {reason}\n", encoding="utf-8")
+    audit.log("kill_switch_triggered", cfg.mode.value, "mcp:sorare-exec", "stopped", {"reason": reason})
+    return _safe_json({"kill_switch_active": True, "path": str(cfg.kill_switch_file), "reason": reason})
+
+
+@mcp.tool()
+def get_pending_approvals() -> str:
+    """List TradeIntents awaiting human approval in MODE=approval."""
+    _, db, _, _ = _build_runtime()
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT intent_id, action, card_slug, player_slug, price_eur, expected_profit_eur, expected_roi, status, created_at "
+            "FROM trade_intents WHERE status = 'pending_approval' ORDER BY created_at DESC LIMIT 25"
+        ).fetchall()
+    return _safe_json({"mode": AgentConfig.from_env().mode.value, "pending": [dict(r) for r in rows]})
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

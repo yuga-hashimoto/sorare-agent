@@ -1,0 +1,24 @@
+{
+  "_comment": "Reference stdio MCP template for ~/.gemini/config/mcp_config.json. NOTE: Antigravity's official mcp_config.json schema only defines command/args/env (not per-server 'disabled'). To keep sorare-exec natively disabled by default, use the bundled plugins under .agents/plugins/sorare-read and .agents/plugins/sorare-exec (which sets disabled:true in plugin.json). Only copy sorare-exec into global mcp_config.json when you explicitly opt in.",
+  "mcpServers": {
+    "sorare-read": {
+      "command": "/home/antigravity/.venv/bin/sorare-mcp-read",
+      "args": [],
+      "env": {
+        "SORARE_MODE": "paper",
+        "SORARE_DB_PATH": "/home/antigravity/data/sorare_agent.db"
+      }
+    }
+  },
+  "_disabledExecServerTemplate": {
+    "sorare-exec": {
+      "disabled": true,
+      "command": "/home/antigravity/.venv/bin/sorare-mcp-exec",
+      "args": [],
+      "env": {
+        "SORARE_MODE": "paper",
+        "SORARE_DB_PATH": "/home/antigravity/data/sorare_agent.db"
+      }
+    }
+  }
+}

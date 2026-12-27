@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sorare-exec": {
+      "command": ".venv/bin/sorare-mcp-exec",
+      "args": [],
+      "env": {
+        "SORARE_MODE": "paper"
+      }
+    }
+  }
+}
