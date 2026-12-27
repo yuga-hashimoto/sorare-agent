@@ -14,13 +14,15 @@ try:
 except ImportError:  # pragma: no cover - fallback for mcp v1
     from mcp.server.fastmcp import FastMCP as _BaseMCP  # type: ignore
 
-from sorare_agent.config import AgentConfig, ExecutionMode
+from sorare_agent.api.graphql_client import SorareGraphQLClient
+from sorare_agent.config import AgentConfig
 from sorare_agent.context.base import parse_llm_signal_json
 from sorare_agent.execution.executor import OrderExecutor
 from sorare_agent.models import Rarity, SupportedCurrency, TradeAction, TradeIntent
 from sorare_agent.safety.audit import AuditLogger
 from sorare_agent.safety.guardrails import HardGuardrails
 from sorare_agent.secrets import redact_secrets
+from sorare_agent.services.sync import approve_pending_intent as _approve_intent_service
 from sorare_agent.storage.db import Database
 from sorare_agent.trading.paper_broker import PaperBroker
 
@@ -31,13 +33,14 @@ def _safe_json(data: Any) -> str:
     return redact_secrets(json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
-def _build_runtime() -> tuple[AgentConfig, Database, AuditLogger, OrderExecutor]:
+def _build_runtime(*, with_exec_client: bool = False) -> tuple[AgentConfig, Database, AuditLogger, OrderExecutor]:
     cfg = AgentConfig.from_env()
     db = Database(cfg.db_path)
     audit = AuditLogger(db, cfg.audit_log_path)
     guardrails = HardGuardrails(cfg, db, audit)
     broker = PaperBroker(cfg, db, guardrails, audit)
-    executor = OrderExecutor(cfg, db, guardrails, audit, broker)
+    exec_client = SorareGraphQLClient(cfg, db=db, use_exec_credentials=True) if with_exec_client else None
+    executor = OrderExecutor(cfg, db, guardrails, audit, broker, exec_client=exec_client)
     return cfg, db, audit, executor
 
 
@@ -96,7 +99,7 @@ async def submit_trade_intent(
     In MODE=approval: stages pending approval only (human_approved=False).
     In MODE=auto: executes only if double-lock and all guardrails pass.
     """
-    _, _, _, executor = _build_runtime()
+    _, _, _, executor = _build_runtime(with_exec_client=True)
     intent = TradeIntent(
         action=TradeAction(action.upper()),
         card_slug=card_slug,
@@ -117,6 +120,14 @@ async def submit_trade_intent(
         reason=reason,
     )
     res = await executor.process_intent(intent, human_approved=False, actor="mcp:sorare-exec")
+    return _safe_json(res)
+
+
+@mcp.tool()
+async def approve_pending_intent(intent_id: str, confirm_phrase: str) -> str:
+    """Approve and execute a staged MODE=approval TradeIntent (requires exact 'APPROVE:<intent_id>')."""
+    cfg, db, audit, executor = _build_runtime(with_exec_client=True)
+    res = await _approve_intent_service(intent_id, confirm_phrase, cfg, db, executor, audit)
     return _safe_json(res)
 
 

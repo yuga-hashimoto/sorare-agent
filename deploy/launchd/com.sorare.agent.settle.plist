@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.sorare.agent.settle</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>/ABSOLUTE/PATH/TO/REPO/.venv/bin/sorare-agent sync-prices &amp;&amp; /ABSOLUTE/PATH/TO/REPO/.venv/bin/sorare-agent paper-settle &amp;&amp; /ABSOLUTE/PATH/TO/REPO/.venv/bin/sorare-agent sync-news</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/ABSOLUTE/PATH/TO/REPO</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>SORARE_MODE</key>
+        <string>paper</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>7200</integer>
+    <key>StandardOutPath</key>
+    <string>/ABSOLUTE/PATH/TO/REPO/logs/settle.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/ABSOLUTE/PATH/TO/REPO/logs/settle.stderr.log</string>
+</dict>
+</plist>

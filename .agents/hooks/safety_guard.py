@@ -36,7 +36,7 @@ _AUTO_MODE_CMD_RE = re.compile(
 )
 
 _EXEC_CONFIRM_CMD_RE = re.compile(
-    r"\bsorare-agent\s+(approve|execute-live|submit-lineup\s+--live)\b",
+    r"\bsorare-agent\s+(approve|execute-live|lineup-check[^\n]*--submit-live|submit-lineup[^\n]*--live)\b",
     re.IGNORECASE,
 )
 

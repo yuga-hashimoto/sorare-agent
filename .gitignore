@@ -41,6 +41,7 @@ build/
 .cache/
 .config/
 .gemini/
+.gitconfig
 .gradle/
 .local/
 .npm/
@@ -48,3 +49,4 @@ build/
 .ssh/
 .wget-hsts
 upload/
+yuga-hashimoto/

@@ -4,8 +4,17 @@
 # Market scan every 30 minutes
 */30 * * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent scan --limit 25 >> logs/cron_scan.log 2>&1
 
+# Sync recent tokenPrices & settle open paper positions every 2 hours
+15 */2 * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent sync-prices && .venv/bin/sorare-agent paper-settle >> logs/cron_settle.log 2>&1
+
+# Sync football RSS/Atom news signals every 3 hours
+30 */3 * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent sync-news >> logs/cron_news.log 2>&1
+
+# Sync owned squad + Gameweek rules & run pre-deadline lineup check twice daily (07:30 and 17:30)
+30 7,17 * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent sync-squad && .venv/bin/sorare-agent lineup-check --webhook >> logs/cron_lineup.log 2>&1
+
 # Daily paper/trading & inventory report at 08:00 local time
 0 8 * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent report daily >> logs/cron_report.log 2>&1
 
 # Weekly trade review & Gameweek report every Monday at 09:00 local time
-0 9 * * 1 cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent report weekly >> logs/cron_report.log 2>&1
+0 9 * * 1 cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent report weekly --webhook >> logs/cron_report.log 2>&1

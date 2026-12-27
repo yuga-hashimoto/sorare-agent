@@ -1,4 +1,4 @@
-"""Operational CLI for Sorare agent scheduling, paper trading, reporting, and kill switch control."""
+"""Operational CLI for Sorare agent scheduling, paper trading, sync, lineup checks, and approval."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from sorare_agent.api.queries import (
 )
 from sorare_agent.config import AgentConfig
 from sorare_agent.context.base import parse_llm_signal_json
+from sorare_agent.context.rss_provider import RSSContextProvider
 from sorare_agent.execution.executor import OrderExecutor
 from sorare_agent.gameplay.optimizer import find_upgrade_targets, optimize_lineups
 from sorare_agent.models import (
@@ -35,20 +36,44 @@ from sorare_agent.reporting.markdown import render_performance_report
 from sorare_agent.reporting.notifier import LocalMarkdownNotifier, WebhookNotifier
 from sorare_agent.safety.audit import AuditLogger
 from sorare_agent.safety.guardrails import HardGuardrails
+from sorare_agent.services.sync import (
+    approve_pending_intent,
+    run_lineup_check,
+    settle_paper_positions,
+    sync_news_signals,
+    sync_owned_squad_and_gameweek,
+    sync_player_prices,
+)
 from sorare_agent.storage.db import Database
 from sorare_agent.trading.inventory import audit_inventory
 from sorare_agent.trading.paper_broker import PaperBroker
 from sorare_agent.trading.valuation import build_buy_intent, evaluate_listing
 
 
-def _bootstrap(env_file: Path | None = None) -> tuple[AgentConfig, Database, AuditLogger, HardGuardrails, PaperBroker, OrderExecutor]:
+def _bootstrap(
+    env_file: Path | None = None,
+    *,
+    with_exec_client: bool = False,
+) -> tuple[AgentConfig, Database, AuditLogger, HardGuardrails, PaperBroker, OrderExecutor]:
     cfg = AgentConfig.from_env(env_file)
     db = Database(cfg.db_path)
     audit = AuditLogger(db, cfg.audit_log_path)
     guardrails = HardGuardrails(cfg, db, audit)
     broker = PaperBroker(cfg, db, guardrails, audit)
-    executor = OrderExecutor(cfg, db, guardrails, audit, broker)
+    exec_client = SorareGraphQLClient(cfg, db=db, use_exec_credentials=True) if with_exec_client else None
+    executor = OrderExecutor(cfg, db, guardrails, audit, broker, exec_client=exec_client)
     return cfg, db, audit, guardrails, broker, executor
+
+
+def _collect_tracked_players(db: Database, cfg: AgentConfig, explicit_csv: str = "") -> list[str]:
+    if explicit_csv.strip():
+        return [s.strip() for s in explicit_csv.split(",") if s.strip()]
+    slugs: list[str] = []
+    for pos in db.get_open_positions(cfg.mode.value):
+        slugs.append(str(pos["player_slug"]))
+    for card in db.get_owned_cards(Rarity(cfg.rarity)):
+        slugs.append(card.player_slug)
+    return list(dict.fromkeys(slugs))
 
 
 async def _cmd_scan(cfg: AgentConfig, db: Database, executor: OrderExecutor, limit: int) -> None:
@@ -138,7 +163,6 @@ async def _cmd_report(cfg: AgentConfig, db: Database, broker: PaperBroker, perio
 async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, executor: OrderExecutor) -> None:
     """Run an end-to-end offline paper-trading + lineup optimization sample without real credentials."""
     now = utc_now()
-    # Seed historical sales for 2 players
     for idx, price in enumerate([16.5, 17.0, 16.0, 17.5, 16.8, 17.2, 16.4, 16.9]):
         db.record_sale(
             SaleRecord(
@@ -164,7 +188,6 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
             )
         )
 
-    # Record LLM-structured catalyst signal
     sig = NewsSignal(
         player_slug="takefusa-kubo",
         confidence=0.80,
@@ -204,10 +227,8 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
         intent = build_buy_intent(listing, val, "Demo swing buy: under floor + starter catalyst")
         buy_res = await executor.process_intent(intent, actor="cli:demo-dryrun")
 
-    # Simulate subsequent floor rally and settle paper trade
     closed = broker.mark_and_settle({"takefusa-kubo": 18.20}, as_of=now + timedelta(days=4))
 
-    # Seed owned Limited squad & optimize 2 competitions + "+1 card" upgrade recommendation
     squad = [
         OwnedCard(card_slug="gk-1", asset_id="a1", player_slug="gk-one", player_name="Zion Suzuki", position=Position.GOALKEEPER, club_slug="parma", league_slug="serie-a", age=23, l5_avg=58, l15_avg=55, bonus_pct=0.05),
         OwnedCard(card_slug="def-1", asset_id="a2", player_slug="def-one", player_name="Ko Itakura", position=Position.DEFENDER, club_slug="gladbach", league_slug="bundesliga", age=27, l5_avg=56, l15_avg=54, bonus_pct=0.05),
@@ -263,6 +284,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch = sub.add_parser("watch", help="Run ActionCable real-time market watcher")
     p_watch.add_argument("--max-events", type=int, default=None)
 
+    p_prices = sub.add_parser("sync-prices", help="Sync recent Sorare tokenPrices sales for tracked players")
+    p_prices.add_argument("--players", default="", help="Comma-separated player slugs (defaults to owned + open positions)")
+    p_prices.add_argument("--limit", type=int, default=20)
+
+    sub.add_parser("sync-squad", help="Sync owned Football cards and upcoming So5 Gameweek leaderboards")
+
+    p_news = sub.add_parser("sync-news", help="Fetch football RSS/Atom news and record baseline NewsSignals")
+    p_news.add_argument("--players", default="", help="Comma-separated player slugs (defaults to owned + open positions)")
+    p_news.add_argument("--feeds", default="", help="Comma-separated RSS/Atom URLs (defaults to SORARE_NEWS_FEEDS)")
+
+    p_settle = sub.add_parser("paper-settle", help="Mark open paper positions to latest floor and settle exits")
+    p_settle.add_argument("--offline", action="store_true", help="Use cached SQLite floors without calling Sorare API")
+
+    p_lu = sub.add_parser("lineup-check", help="Optimize Gameweek lineups, check upgrades, and emit report")
+    p_lu.add_argument("--submit-live", action="store_true", help="Attempt live So5 submission (blocked in MODE=paper)")
+    p_lu.add_argument("--approved", action="store_true", help="Mark explicit human approval for MODE=approval submit")
+    p_lu.add_argument("--confirm", action="store_true", help="Also call confirmSo5Lineups after draft creation")
+    p_lu.add_argument("--webhook", action="store_true", help="Also push lineup report to configured Webhook")
+
+    sub.add_parser("pending", help="List TradeIntents awaiting human approval in MODE=approval")
+
+    p_app = sub.add_parser("approve", help="Approve and execute a staged MODE=approval TradeIntent")
+    p_app.add_argument("intent_id", help="TradeIntent ID to approve")
+    p_app.add_argument("--confirm-phrase", required=True, help="Exact string 'APPROVE:<intent_id>'")
+
     p_rep = sub.add_parser("report", help="Generate daily or weekly Markdown report")
     p_rep.add_argument("period", choices=["daily", "weekly"])
     p_rep.add_argument("--webhook", action="store_true")
@@ -281,7 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    cfg, db, audit, _, broker, executor = _bootstrap()
+    need_exec = args.command in ("approve",) or (args.command == "lineup-check" and getattr(args, "submit_live", False))
+    cfg, db, audit, guardrails, broker, executor = _bootstrap(with_exec_client=need_exec)
 
     if args.command == "status":
         print(
@@ -300,6 +347,51 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(_cmd_scan(cfg, db, executor, args.limit))
     elif args.command == "watch":
         asyncio.run(_cmd_watch(cfg, db, args.max_events))
+    elif args.command == "sync-prices":
+        players = _collect_tracked_players(db, cfg, args.players)
+        client = SorareGraphQLClient(cfg, db=db)
+        res = asyncio.run(sync_player_prices(client, db, players, Rarity(cfg.rarity), args.limit))
+        print(json.dumps(res, indent=2))
+    elif args.command == "sync-squad":
+        client = SorareGraphQLClient(cfg, db=db)
+        res = asyncio.run(sync_owned_squad_and_gameweek(client, db, Rarity(cfg.rarity)))
+        print(json.dumps(res, indent=2, default=str))
+    elif args.command == "sync-news":
+        players = _collect_tracked_players(db, cfg, args.players)
+        feeds = [u.strip() for u in args.feeds.split(",") if u.strip()] if args.feeds else cfg.news_feed_urls
+        provider = RSSContextProvider(feeds)
+        res = asyncio.run(sync_news_signals(provider, db, audit, cfg.mode.value, players))
+        print(json.dumps(res, indent=2, default=str))
+    elif args.command == "paper-settle":
+        client = None if args.offline else SorareGraphQLClient(cfg, db=db)
+        res = asyncio.run(settle_paper_positions(db, broker, cfg, client=client))
+        print(json.dumps(res, indent=2, default=str))
+    elif args.command == "lineup-check":
+        res = asyncio.run(
+            run_lineup_check(
+                cfg,
+                db,
+                guardrails,
+                audit,
+                broker,
+                exec_client=executor.exec_client,
+                submit_live=args.submit_live,
+                human_approved=args.approved,
+                confirm_immediately=args.confirm,
+                notify_webhook=args.webhook,
+            )
+        )
+        print(json.dumps(res, indent=2, default=str))
+    elif args.command == "pending":
+        with db.connect() as conn:
+            rows = conn.execute(
+                "SELECT intent_id, action, card_slug, player_slug, price_eur, expected_profit_eur, expected_roi, status, created_at "
+                "FROM trade_intents WHERE status = 'pending_approval' ORDER BY created_at DESC LIMIT 25"
+            ).fetchall()
+        print(json.dumps({"mode": cfg.mode.value, "pending": [dict(r) for r in rows]}, indent=2))
+    elif args.command == "approve":
+        res = asyncio.run(approve_pending_intent(args.intent_id, args.confirm_phrase, cfg, db, executor, audit))
+        print(json.dumps(res, indent=2, default=str))
     elif args.command == "report":
         asyncio.run(_cmd_report(cfg, db, broker, args.period, args.webhook))
     elif args.command == "add-signal":

@@ -64,13 +64,20 @@ SQLite にサンプル相場・ニュースシグナル・所持スカッドを�
 
 ### 通常 CLI コマンド
 ```bash
-.venv/bin/sorare-agent status                  # モード・キルスイッチ・日次リスク状況確認
-.venv/bin/sorare-agent scan --limit 25         # Limited Single Sale Offer スキャン
-.venv/bin/sorare-agent watch                   # ActionCable リアルタイム監視
-.venv/bin/sorare-agent report daily            # 日次 Markdown レポート生成（--webhook で通知）
-.venv/bin/sorare-agent report weekly           # 週次レビューレポート生成
-.venv/bin/sorare-agent stop --reason "確認中"   # キルスイッチ（STOP ファイル）即時発動
-.venv/bin/sorare-agent resume                  # STOP 解除 & サーキットブレーカーリセット
+.venv/bin/sorare-agent status                                  # モード・キルスイッチ・日次リスク状況確認
+.venv/bin/sorare-agent scan --limit 25                         # Limited Single Sale Offer スキャン
+.venv/bin/sorare-agent watch                                   # ActionCable リアルタイム監視
+.venv/bin/sorare-agent sync-prices                             # 追跡選手の直近成約履歴（tokenPrices）同期
+.venv/bin/sorare-agent sync-squad                              # 所持カード＋次回 Gameweek コンペ規定同期
+.venv/bin/sorare-agent sync-news                               # RSS/Atom ニュース取得＆シグナル自動登録
+.venv/bin/sorare-agent paper-settle                            # オープン中ペーパーポジションを最新フロアで自動決済
+.venv/bin/sorare-agent lineup-check --webhook                  # 締切前 MILP 編成＋補強提案＋通知（MODE=paperは提出しない）
+.venv/bin/sorare-agent pending                                 # MODE=approval の承認待ち注文一覧
+.venv/bin/sorare-agent approve <ID> --confirm-phrase APPROVE:<ID>  # 明示承認→署名・実行
+.venv/bin/sorare-agent report daily                            # 日次 Markdown レポート生成（--webhook で通知）
+.venv/bin/sorare-agent report weekly                           # 週次レビューレポート生成
+.venv/bin/sorare-agent stop --reason "確認中"                   # キルスイッチ（STOP ファイル）即時発動
+.venv/bin/sorare-agent resume                                  # STOP 解除 & サーキットブレーカーリセット
 ```
 
 ### 自動テスト（pytest）

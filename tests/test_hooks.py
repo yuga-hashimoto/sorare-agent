@@ -48,3 +48,13 @@ def test_hook_denies_shell_secret_read_and_auto_mode() -> None:
 def test_hook_forces_ask_on_sorare_exec_mcp_calls() -> None:
     res = _run_hook({"toolCall": {"name": "sorare-exec__submit_trade_intent", "args": {"price_eur": 12.0}}})
     assert res["decision"] == "force_ask"
+
+    res_cli_approve = _run_hook(
+        {"toolCall": {"name": "run_command", "args": {"CommandLine": ".venv/bin/sorare-agent approve id-1 --confirm-phrase APPROVE:id-1"}}}
+    )
+    assert res_cli_approve["decision"] == "force_ask"
+
+    res_cli_lu = _run_hook(
+        {"toolCall": {"name": "run_command", "args": {"CommandLine": ".venv/bin/sorare-agent lineup-check --submit-live"}}}
+    )
+    assert res_cli_lu["decision"] == "force_ask"

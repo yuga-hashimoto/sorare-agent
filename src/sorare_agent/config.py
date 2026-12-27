@@ -66,9 +66,10 @@ class AgentConfig(BaseModel):
     max_query_depth: int = Field(default=10, ge=1, le=12)
     max_payload_bytes: int = Field(default=32768, ge=1024)
 
-    # Optional notifications
+    # Optional notifications & external news feeds
     webhook_url: str = ""
     webhook_type: str = "generic"
+    news_feed_urls: list[str] = Field(default_factory=list)
 
     @property
     def is_kill_switch_active(self) -> bool:
@@ -93,6 +94,8 @@ class AgentConfig(BaseModel):
 
         mode_raw = os.getenv("SORARE_MODE", "paper").strip().lower()
         mode = ExecutionMode(mode_raw) if mode_raw in {m.value for m in ExecutionMode} else ExecutionMode.PAPER
+        feeds_raw = os.getenv("SORARE_NEWS_FEEDS", "").strip()
+        feeds = [u.strip() for u in feeds_raw.split(",") if u.strip()]
 
         return cls(
             mode=mode,
@@ -113,4 +116,5 @@ class AgentConfig(BaseModel):
             kill_switch_file=Path(os.getenv("SORARE_KILL_SWITCH_FILE", "STOP")),
             webhook_url=os.getenv("SORARE_WEBHOOK_URL", "").strip(),
             webhook_type=os.getenv("SORARE_WEBHOOK_TYPE", "generic").strip().lower(),
+            news_feed_urls=feeds,
         )
