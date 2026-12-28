@@ -34,7 +34,7 @@ query ConfigQuery {
 """
 
 LIVE_SINGLE_SALE_OFFERS_QUERY = """
-query LiveSingleSaleOffers($first: Int = 20, $after: String, $playerSlug: String, $sport: Sport = FOOTBALL) {
+query LiveSingleSaleOffers($first: Int = 8, $after: String, $playerSlug: String, $sport: Sport = FOOTBALL) {
   tokens {
     liveSingleSaleOffers(first: $first, after: $after, playerSlug: $playerSlug, sport: $sport) {
       pageInfo {
@@ -43,14 +43,11 @@ query LiveSingleSaleOffers($first: Int = 20, $after: String, $playerSlug: String
       }
       nodes {
         id
-        status
-        startDate
-        endDate
-        settlementCurrencies
         receiverSide {
           amounts {
             eurCents
             usdCents
+            gbpCents
             wei
             lamport
             referenceCurrency
@@ -63,7 +60,6 @@ query LiveSingleSaleOffers($first: Int = 20, $after: String, $playerSlug: String
             rarityTyped
             seasonYear
             inSeasonEligible
-            anyPositions
             anyPlayer {
               slug
               displayName
@@ -99,6 +95,8 @@ query LiveAuctions($first: Int = 20, $after: String, $sport: Sport = FOOTBALL) {
         bestBid {
           amounts {
             eurCents
+            usdCents
+            gbpCents
             wei
             lamport
             referenceCurrency
@@ -127,21 +125,50 @@ query LiveAuctions($first: Int = 20, $after: String, $sport: Sport = FOOTBALL) {
 """
 
 PLAYER_TOKEN_PRICES_QUERY = """
-query PlayerTokenPrices($playerSlug: String!, $rarity: Rarity!, $first: Int = 20) {
+query PlayerTokenPrices($playerSlug: String!, $rarity: Rarity!, $seasonEligibility: SeasonEligibility!, $first: Int = 20, $from: ISO8601DateTime) {
   tokens {
-    tokenPrices(playerSlug: $playerSlug, rarity: $rarity, first: $first) {
+    tokenPrices(playerSlug: $playerSlug, rarity: $rarity, seasonEligibility: $seasonEligibility, first: $first, from: $from) {
       id
       date
       amounts {
         eurCents
         usdCents
+        gbpCents
         wei
         lamport
         referenceCurrency
       }
       card {
         slug
-        seasonYear
+        inSeasonEligible
+      }
+      deal {
+        __typename
+      }
+    }
+  }
+}
+"""
+
+PLAYER_FLOOR_QUERY = """
+query PlayerFloor($playerSlug: String!, $rarity: Rarity!, $inSeason: Boolean) {
+  anyPlayer(slug: $playerSlug) {
+    slug
+    lowestPriceAnyCard(rarity: $rarity, inSeason: $inSeason) {
+      slug
+      inSeasonEligible
+      liveSingleSaleOffer {
+        id
+        receiverSide {
+          amounts {
+            eurCents
+            usdCents
+            gbpCents
+            wei
+            lamport
+            referenceCurrency
+          }
+        }
       }
     }
   }
@@ -216,7 +243,7 @@ query UpcomingSo5Leaderboards($first: Int = 20, $after: String, $rarities: [So5L
         powerCap
         teamsCap
         cutOffDate
-        canCompose
+        canCompose { value }
         so5Fixture {
           slug
           gameWeek

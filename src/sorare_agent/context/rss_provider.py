@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import xml.etree.ElementTree as ET
-from typing import Iterable
+from collections.abc import Iterable
 
 import httpx
 
 from sorare_agent.context.base import RawContextItem
 from sorare_agent.models import CatalystType, NewsSignal
 
+logger = logging.getLogger(__name__)
+
 _RULES: list[tuple[re.Pattern[str], CatalystType, float, float, float, int]] = [
     # (pattern, catalyst_type, confidence, price_impact_pct, score_impact_pts, horizon_days)
     (
-        re.compile(r"\b(ruled out|torn acl|hamstring injury|sidelined|injured|fracture|surgery|out for)\b", re.I),
+        re.compile(r"\b(ruled out|torn acl|hamstring injury|sidelined|injured|fracture|surgery|out for)\b", re.IGNORECASE),
         CatalystType.INJURY_OUT,
         0.65,
         -0.14,
@@ -23,7 +26,7 @@ _RULES: list[tuple[re.Pattern[str], CatalystType, float, float, float, int]] = [
         14,
     ),
     (
-        re.compile(r"\b(suspended|red card|ban|suspension)\b", re.I),
+        re.compile(r"\b(suspended|red card|ban|suspension)\b", re.IGNORECASE),
         CatalystType.SUSPENSION,
         0.70,
         -0.06,
@@ -31,7 +34,7 @@ _RULES: list[tuple[re.Pattern[str], CatalystType, float, float, float, int]] = [
         7,
     ),
     (
-        re.compile(r"\b(returns to training|back in training|injury return|fit to play|cleared to play|recovered)\b", re.I),
+        re.compile(r"\b(returns to training|back in training|injury return|fit to play|cleared to play|recovered)\b", re.IGNORECASE),
         CatalystType.INJURY_RETURN,
         0.60,
         0.09,
@@ -39,7 +42,7 @@ _RULES: list[tuple[re.Pattern[str], CatalystType, float, float, float, int]] = [
         10,
     ),
     (
-        re.compile(r"\b(confirmed starter|expected to start|named in starting xi|starts tonight|returns to starting)\b", re.I),
+        re.compile(r"\b(confirmed starter|expected to start|named in starting xi|starts tonight|returns to starting)\b", re.IGNORECASE),
         CatalystType.LINEUP_STARTER,
         0.60,
         0.07,
@@ -47,7 +50,7 @@ _RULES: list[tuple[re.Pattern[str], CatalystType, float, float, float, int]] = [
         5,
     ),
     (
-        re.compile(r"\b(dropped to the bench|benched|rotated out|on the bench)\b", re.I),
+        re.compile(r"\b(dropped to the bench|benched|rotated out|on the bench)\b", re.IGNORECASE),
         CatalystType.LINEUP_BENCHED,
         0.55,
         -0.06,
@@ -55,7 +58,7 @@ _RULES: list[tuple[re.Pattern[str], CatalystType, float, float, float, int]] = [
         5,
     ),
     (
-        re.compile(r"\b(completes transfer|official signing|signs for|loan move confirmed)\b", re.I),
+        re.compile(r"\b(completes transfer|official signing|signs for|loan move confirmed)\b", re.IGNORECASE),
         CatalystType.TRANSFER_CONFIRMED,
         0.60,
         0.08,
@@ -63,7 +66,7 @@ _RULES: list[tuple[re.Pattern[str], CatalystType, float, float, float, int]] = [
         21,
     ),
     (
-        re.compile(r"\b(transfer talks|linked with|close to joining|transfer target)\b", re.I),
+        re.compile(r"\b(transfer talks|linked with|close to joining|transfer target)\b", re.IGNORECASE),
         CatalystType.TRANSFER_RUMOR,
         0.40,
         0.05,
@@ -132,7 +135,7 @@ def classify_context_item(item: RawContextItem) -> NewsSignal | None:
     for pattern, catalyst, conf, price_pct, score_pts, horizon in _RULES:
         if pattern.search(combined):
             stable_id = hashlib.sha256(
-                f"{item.player_slug}|{catalyst.value}|{item.source_url or item.title}".encode("utf-8")
+                f"{item.player_slug}|{catalyst.value}|{item.source_url or item.title}".encode()
             ).hexdigest()[:24]
             summary = item.title[:480] if item.title else item.body[:480]
             return NewsSignal(
@@ -175,7 +178,8 @@ class RSSContextProvider:
                     resp = await client.get(url, headers={"user-agent": "sorare-agent-rss/0.1.0"})
                     resp.raise_for_status()
                     entries = parse_feed_xml(resp.text)
-                except Exception:
+                except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
+                    logger.warning("RSS/Atom fetch or parse failed for %s: %s", url, exc)
                     continue
 
                 for title, body, link, pub in entries:

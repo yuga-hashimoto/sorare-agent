@@ -5,7 +5,14 @@ from __future__ import annotations
 from datetime import timedelta
 
 from sorare_agent.config import AgentConfig
-from sorare_agent.models import CatalystType, MarketListing, NewsSignal, Rarity, SaleRecord, utc_now
+from sorare_agent.models import (
+    CatalystType,
+    MarketListing,
+    NewsSignal,
+    Rarity,
+    SaleRecord,
+    utc_now,
+)
 from sorare_agent.trading.valuation import evaluate_listing
 
 

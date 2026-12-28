@@ -53,6 +53,7 @@ def get_system_status() -> str:
             "auto_double_lock_open": cfg.is_auto_double_locked_open,
             "circuit_breaker": db.get_circuit_breaker(),
             "daily_stats": db.get_daily_stats(cfg.mode.value),
+            "unresolved_orders": db.get_unresolved_orders(),
             "limits": {
                 "max_budget_eur": cfg.max_budget_eur,
                 "max_trade_eur": cfg.max_trade_eur,
@@ -65,16 +66,19 @@ def get_system_status() -> str:
 
 
 @mcp.tool()
-def search_recent_sales(player_slug: str, rarity: str = "limited", days: int = 30) -> str:
-    """Fetch locally cached recent market sales and latest floor for a player."""
+def search_recent_sales(
+    player_slug: str, rarity: str = "limited", days: int = 30, in_season: bool = True
+) -> str:
+    """Fetch locally cached recent secondary market sales and latest floor for a player."""
     _, db, _ = _deps()
     r = Rarity(rarity.lower())
-    sales = db.get_recent_sales(player_slug, r, days=days)
-    floor = db.get_latest_floor(player_slug, r)
+    sales = db.get_recent_sales(player_slug, r, in_season=in_season, days=days)
+    floor = db.get_latest_floor(player_slug, r, in_season=in_season)
     return _safe_json(
         {
             "player_slug": player_slug,
             "rarity": r.value,
+            "in_season": in_season,
             "days": days,
             "latest_floor_eur": floor,
             "sales_count": len(sales),
@@ -91,6 +95,7 @@ def evaluate_market_candidate(
     floor_price_eur: float,
     rarity: str = "limited",
     listing_type: str = "single_sale_offer",
+    in_season: bool = True,
 ) -> str:
     """Run deterministic EV, fee, FX spread, and liquidity filters on a candidate card listing."""
     cfg, db, _ = _deps()
@@ -103,10 +108,11 @@ def evaluate_market_candidate(
         player_slug=player_slug,
         player_name=player_slug,
         rarity=r,
+        in_season=in_season,
         ask_price_eur=ask_price_eur,
         floor_price_eur=floor_price_eur,
     )
-    sales = db.get_recent_sales(player_slug, r, days=30)
+    sales = db.get_recent_sales(player_slug, r, in_season=in_season, days=30)
     signals = db.get_active_signals(player_slug)
     result = evaluate_listing(listing, sales, cfg, signals)
     return _safe_json(result.model_dump())

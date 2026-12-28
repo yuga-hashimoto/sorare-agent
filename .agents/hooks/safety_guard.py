@@ -35,8 +35,15 @@ _AUTO_MODE_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HUMAN_ONLY_CMD_RE = re.compile(
+    r"(\bsorare-agent\s+(approve|resume)\b)|"
+    r"(\bsorare[-_]agent\.cli\s+(approve|resume)\b)|"
+    r"(--approved\b)",
+    re.IGNORECASE,
+)
+
 _EXEC_CONFIRM_CMD_RE = re.compile(
-    r"\bsorare-agent\s+(approve|execute-live|lineup-check[^\n]*--submit-live|submit-lineup[^\n]*--live)\b",
+    r"\bsorare-agent\s+(execute-live|lineup-check[^\n]*--submit-live|submit-lineup[^\n]*--live|reconcile)\b",
     re.IGNORECASE,
 )
 
@@ -68,6 +75,14 @@ def evaluate_hook_payload(payload: dict[str, Any]) -> dict[str, str]:
                 "decision": "deny",
                 "reason": "Blocked by sorare-safety-guard: unattended MODE=auto launch is blocked by workspace hook.",
             }
+        if _HUMAN_ONLY_CMD_RE.search(cmd):
+            return {
+                "decision": "deny",
+                "reason": (
+                    "Blocked by sorare-safety-guard: approve/resume/--approved are human-only interactive CLI actions "
+                    "and may not be run by an agent."
+                ),
+            }
         if _EXEC_CONFIRM_CMD_RE.search(cmd):
             return {
                 "decision": "force_ask",
@@ -89,7 +104,7 @@ def main() -> int:
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         # Must emit valid protojson and exit 0
         sys.stdout.write(json.dumps({"decision": "allow"}))
         return 0

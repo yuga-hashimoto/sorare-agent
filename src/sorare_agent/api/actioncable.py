@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from typing import Any, Awaitable, Callable
+import logging
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import websockets
 
 from sorare_agent.config import AgentConfig
 from sorare_agent.secrets import EnvSecretProvider, SecretProvider
 from sorare_agent.storage.db import Database
+
+logger = logging.getLogger(__name__)
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
@@ -127,7 +131,7 @@ class ActionCableWatcher:
             try:
                 async with websockets.connect(
                     self.config.ws_url,
-                    subprotocols=["actioncable-v1-json"],
+                    subprotocols=["actioncable-v1-json"],  # type: ignore[list-item]
                     additional_headers=self._build_headers(),
                     ping_interval=20,
                     ping_timeout=20,
@@ -155,12 +159,15 @@ class ActionCableWatcher:
                                     await res
                             if max_events is not None and processed >= max_events:
                                 return processed
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 # Stale stream watchdog (sorare/api#236): reconnect cleanly
                 await asyncio.sleep(min(backoff, self.max_backoff_sec))
                 backoff = min(backoff * 2.0, self.max_backoff_sec)
-            except Exception as exc:
-                self.db.record_api_error(f"ActionCable error: {exc}", self.config.max_consecutive_api_errors)
+            except (websockets.exceptions.WebSocketException, OSError, ValueError, KeyError) as exc:
+                logger.warning("ActionCable stream error: %s", exc)
+                cb = self.db.record_api_error(f"ActionCable error: {exc}", self.config.max_consecutive_api_errors)
+                if int(cb.get("tripped", 0)) == 1:
+                    break
                 await asyncio.sleep(min(backoff, self.max_backoff_sec))
                 backoff = min(backoff * 2.0, self.max_backoff_sec)
 

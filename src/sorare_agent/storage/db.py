@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from sorare_agent.models import (
+    SECONDARY_DEAL_TYPE,
+    CompetitionSpec,
     MarketListing,
     NewsSignal,
     OwnedCard,
@@ -21,12 +24,37 @@ from sorare_agent.models import (
     utc_now,
 )
 from sorare_agent.secrets import redact_secrets
+from sorare_agent.storage.market import (
+    fresh_market_evidence,
+    get_competitions,
+    save_competitions,
+)
+from sorare_agent.storage.migrations import apply_migrations
+from sorare_agent.storage.orders import get_unresolved_orders, resolve_unknown_order
+from sorare_agent.storage.risk import (
+    compute_concentration_exposure,
+    compute_daily_stats,
+    pool_modes,
+)
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
+def _bool_to_db(value: bool | None) -> int | None:
+    return None if value is None else int(bool(value))
+
+
+def _db_to_bool(value: Any) -> bool | None:
+    return None if value is None else bool(value)
+
+
+def _parse_iso(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
 class Database:
-    """Thread-safe SQLite repository with WAL mode and schema auto-migration."""
+    """Thread-safe SQLite repository with WAL mode and ordered schema migrations."""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -41,8 +69,23 @@ class Database:
         try:
             yield conn
             conn.commit()
-        except Exception:
+        except sqlite3.Error:
             conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def immediate_connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a connection and acquire SQLite's write lock via BEGIN IMMEDIATE."""
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except sqlite3.Error:
+            conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -51,6 +94,7 @@ class Database:
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
         with self.connect() as conn:
             conn.executescript(ddl)
+            apply_migrations(conn)
             conn.execute(
                 """
                 INSERT OR IGNORE INTO circuit_breaker_state (id, tripped, reason, consecutive_api_errors, updated_at)
@@ -67,8 +111,8 @@ class Database:
                 """
                 INSERT INTO card_snapshots (
                     card_slug, asset_id, player_slug, rarity, club_slug, league_slug,
-                    ask_price_eur, floor_price_eur, listing_id, listing_type, currency, observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ask_price_eur, floor_price_eur, listing_id, listing_type, currency, observed_at, in_season
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     listing.card_slug,
@@ -83,16 +127,50 @@ class Database:
                     listing.listing_type,
                     listing.currency.value,
                     listing.observed_at.isoformat(),
+                    _bool_to_db(listing.in_season),
                 ),
             )
 
-    def record_sale(self, sale: SaleRecord) -> None:
+    def record_floor_snapshot(
+        self,
+        *,
+        player_slug: str,
+        rarity: Rarity,
+        in_season: bool,
+        floor_price_eur: float,
+        card_slug: str = "",
+        listing_id: str | None = None,
+        currency: SupportedCurrency = SupportedCurrency.EUR,
+        observed_at: datetime | None = None,
+    ) -> None:
         with self.connect() as conn:
             conn.execute(
                 """
+                INSERT INTO card_snapshots (
+                    card_slug, asset_id, player_slug, rarity, club_slug, league_slug,
+                    ask_price_eur, floor_price_eur, listing_id, listing_type, currency, observed_at, in_season
+                ) VALUES (?, '', ?, ?, 'unknown', 'unknown', ?, ?, ?, 'single_sale_offer', ?, ?, ?)
+                """,
+                (
+                    card_slug or f"{player_slug}-{rarity.value}",
+                    player_slug,
+                    rarity.value,
+                    floor_price_eur,
+                    floor_price_eur,
+                    listing_id,
+                    currency.value,
+                    (observed_at or utc_now()).isoformat(),
+                    _bool_to_db(in_season),
+                ),
+            )
+
+    def record_sale(self, sale: SaleRecord) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
                 INSERT OR IGNORE INTO market_sales (
-                    sale_id, player_slug, card_slug, rarity, price_eur, currency, deal_type, sold_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    sale_id, player_slug, card_slug, rarity, price_eur, currency, deal_type, sold_at, in_season
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sale.sale_id,
@@ -103,20 +181,12 @@ class Database:
                     sale.currency.value,
                     sale.deal_type,
                     sale.sold_at.isoformat(),
+                    _bool_to_db(sale.in_season),
                 ),
             )
+            return cur.rowcount == 1
 
-    def get_recent_sales(self, player_slug: str, rarity: Rarity, days: int = 30) -> list[SaleRecord]:
-        cutoff = (utc_now() - timedelta(days=days)).isoformat()
-        with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM market_sales
-                WHERE player_slug = ? AND rarity = ? AND sold_at >= ?
-                ORDER BY sold_at DESC
-                """,
-                (player_slug, rarity.value, cutoff),
-            ).fetchall()
+    def _sales_from_rows(self, rows: Sequence[sqlite3.Row]) -> list[SaleRecord]:
         return [
             SaleRecord(
                 sale_id=r["sale_id"],
@@ -126,22 +196,98 @@ class Database:
                 price_eur=r["price_eur"],
                 currency=SupportedCurrency(r["currency"]),
                 deal_type=r["deal_type"],
-                sold_at=datetime.fromisoformat(r["sold_at"]),
+                in_season=_db_to_bool(r["in_season"]),
+                sold_at=_parse_iso(r["sold_at"]),
             )
             for r in rows
         ]
 
-    def get_latest_floor(self, player_slug: str, rarity: Rarity) -> float | None:
+    def get_recent_sales(
+        self,
+        player_slug: str,
+        rarity: Rarity,
+        in_season: bool,
+        days: float = 30,
+        *,
+        deal_types: Sequence[str] = (SECONDARY_DEAL_TYPE,),
+        conn: sqlite3.Connection | None = None,
+    ) -> list[SaleRecord]:
+        if in_season is None:
+            raise ValueError("in_season season class is required")
+        if not deal_types:
+            return []
+        cutoff = (utc_now() - timedelta(days=days)).isoformat()
+        placeholders = ",".join("?" for _ in deal_types)
+        sql = f"""
+            SELECT * FROM market_sales
+            WHERE player_slug = ? AND rarity = ? AND in_season = ? AND deal_type IN ({placeholders})
+              AND sold_at >= ?
+            ORDER BY sold_at DESC
+        """
+        params: list[Any] = [player_slug, rarity.value, int(in_season), *deal_types, cutoff]
+        if conn is not None:
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            with self.connect() as own_conn:
+                rows = own_conn.execute(sql, params).fetchall()
+        return self._sales_from_rows(rows)
+
+    def get_latest_floor(self, player_slug: str, rarity: Rarity, in_season: bool) -> float | None:
+        if in_season is None:
+            raise ValueError("in_season season class is required")
         with self.connect() as conn:
             row = conn.execute(
                 """
                 SELECT floor_price_eur FROM card_snapshots
-                WHERE player_slug = ? AND rarity = ?
+                WHERE player_slug = ? AND rarity = ? AND in_season = ?
                 ORDER BY observed_at DESC LIMIT 1
                 """,
-                (player_slug, rarity.value),
+                (player_slug, rarity.value, int(in_season)),
             ).fetchone()
         return float(row["floor_price_eur"]) if row else None
+
+    def get_latest_floor_observation(
+        self, player_slug: str, rarity: Rarity, in_season: bool
+    ) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT floor_price_eur, observed_at FROM card_snapshots
+                WHERE player_slug = ? AND rarity = ? AND in_season = ?
+                ORDER BY observed_at DESC LIMIT 1
+                """,
+                (player_slug, rarity.value, int(in_season)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_market_evidence(
+        self,
+        player_slug: str,
+        rarity: Rarity,
+        in_season: bool,
+        *,
+        max_age_hours: float,
+        days: float = 30,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return fresh secondary sales and floor snapshot for season class, or empty fields."""
+        return fresh_market_evidence(
+            self,
+            player_slug,
+            rarity,
+            in_season,
+            max_age_hours=max_age_hours,
+            days=days,
+            now=now,
+        )
+
+    # --- Competitions ---
+
+    def save_competitions(self, competitions: list[CompetitionSpec]) -> None:
+        save_competitions(self, competitions)
+
+    def get_competitions(self) -> list[CompetitionSpec]:
+        return get_competitions(self)
 
     # --- Owned cards ---
 
@@ -260,7 +406,7 @@ class Database:
             ).fetchall()
         return [NewsSignal(**dict(r)) for r in rows]
 
-    # --- Trade intents, orders, positions, daily metrics ---
+    # --- Trade intents, claims, expiry ---
 
     def save_trade_intent(self, intent: TradeIntent, status: str, mode: str) -> None:
         now = utc_now().isoformat()
@@ -302,68 +448,251 @@ class Database:
             row = conn.execute("SELECT * FROM trade_intents WHERE intent_id = ?", (intent_id,)).fetchone()
         return dict(row) if row else None
 
-    def get_daily_stats(self, mode: str, day_utc: datetime | None = None) -> dict[str, float | int]:
-        ref = day_utc or utc_now()
-        day_start = ref.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    def expire_pending_intents(self, ttl_minutes: float, now: datetime | None = None) -> int:
+        ref = now or utc_now()
+        cutoff = (ref - timedelta(minutes=ttl_minutes)).isoformat()
         with self.connect() as conn:
-            orders_row = conn.execute(
+            cur = conn.execute(
                 """
-                SELECT
-                    COUNT(*) AS trade_count,
-                    COALESCE(SUM(CASE WHEN action IN ('BUY_OFFER', 'BID_AUCTION') THEN price_eur ELSE 0 END), 0.0) AS spend_eur
-                FROM orders
-                WHERE mode = ? AND status IN ('filled', 'open', 'settled') AND created_at >= ?
+                UPDATE trade_intents SET status = 'expired', updated_at = ?
+                WHERE status = 'pending_approval' AND created_at < ?
                 """,
-                (mode, day_start),
-            ).fetchone()
+                (ref.isoformat(), cutoff),
+            )
+            return cur.rowcount
 
-            realized_row = conn.execute(
+    def claim_pending_intent(
+        self, intent_id: str, ttl_minutes: float, now: datetime | None = None
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically transition pending_approval -> executing (or expire)."""
+        ref = now or utc_now()
+        cutoff = (ref - timedelta(minutes=ttl_minutes)).isoformat()
+        with self.immediate_connect() as conn:
+            row = conn.execute("SELECT * FROM trade_intents WHERE intent_id = ?", (intent_id,)).fetchone()
+            if row is None:
+                return "not_found", None
+            record = dict(row)
+            if record["status"] != "pending_approval":
+                return "invalid_state", record
+            if _parse_iso(str(record["created_at"])) < _parse_iso(cutoff):
+                conn.execute(
+                    "UPDATE trade_intents SET status = 'expired', updated_at = ? WHERE intent_id = ?",
+                    (ref.isoformat(), intent_id),
+                )
+                record["status"] = "expired"
+                return "expired", record
+            cur = conn.execute(
                 """
-                SELECT COALESCE(SUM(realized_pnl_eur), 0.0) AS realized_pnl
-                FROM positions
-                WHERE mode = ? AND status = 'closed' AND closed_at >= ?
+                UPDATE trade_intents SET status = 'executing', updated_at = ?
+                WHERE intent_id = ? AND status = 'pending_approval'
                 """,
-                (mode, day_start),
-            ).fetchone()
+                (ref.isoformat(), intent_id),
+            )
+            if cur.rowcount != 1:
+                latest = conn.execute("SELECT * FROM trade_intents WHERE intent_id = ?", (intent_id,)).fetchone()
+                return "invalid_state", dict(latest) if latest else None
+            record["status"] = "executing"
+            return "claimed", record
 
-            open_row = conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(entry_price_eur + entry_fee_eur), 0.0) AS deployed_eur,
-                    COALESCE(SUM(current_floor_eur - (entry_price_eur + entry_fee_eur)), 0.0) AS unrealized_pnl
-                FROM positions
-                WHERE mode = ? AND status = 'open'
-                """,
-                (mode,),
-            ).fetchone()
+    # --- Orders & positions ---
 
-        realized_pnl = float(realized_row["realized_pnl"])
-        unrealized_pnl = float(open_row["unrealized_pnl"])
-        daily_net_pnl = realized_pnl + min(0.0, unrealized_pnl)
-        daily_loss = max(0.0, -daily_net_pnl)
+    def insert_order_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        order_id: str,
+        intent: TradeIntent,
+        mode: str,
+        status: str,
+        created_at: str | None = None,
+    ) -> None:
+        now = created_at or utc_now().isoformat()
+        conn.execute(
+            """
+            INSERT INTO orders (
+                order_id, intent_id, mode, action, card_slug, player_slug, club_slug, league_slug,
+                rarity, price_eur, fee_eur, slippage_eur, status, created_at, in_season, error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, '')
+            """,
+            (
+                order_id,
+                intent.intent_id,
+                mode,
+                intent.action.value,
+                intent.card_slug,
+                intent.player_slug,
+                intent.club_slug,
+                intent.league_slug,
+                intent.rarity.value,
+                intent.price_eur,
+                intent.fee_eur,
+                status,
+                now,
+                _bool_to_db(intent.in_season),
+            ),
+        )
 
-        return {
-            "trade_count": int(orders_row["trade_count"]),
-            "spend_eur": float(orders_row["spend_eur"]),
-            "deployed_eur": float(open_row["deployed_eur"]),
-            "realized_pnl_eur": realized_pnl,
-            "unrealized_pnl_eur": unrealized_pnl,
-            "daily_loss_eur": daily_loss,
-        }
+    def get_order(self, order_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_unresolved_orders(self) -> list[dict[str, Any]]:
+        return get_unresolved_orders(self)
+
+    def mark_order_failed(self, order_id: str, reason: str = "") -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE orders SET status = 'failed', error_message = ? WHERE order_id = ?",
+                (reason[:1000], order_id),
+            )
+
+    def mark_order_unknown(self, order_id: str, reason: str = "") -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE orders SET status = 'unknown', error_message = ? WHERE order_id = ?",
+                (reason[:1000], order_id),
+            )
+
+    def mark_order_open(self, order_id: str, external_id: str | None) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE orders SET status = 'open', external_id = ? WHERE order_id = ?",
+                (external_id, order_id),
+            )
+
+    def complete_order(self, order_id: str, external_id: str | None, *, status: str = "filled") -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE orders SET status = ?, external_id = ? WHERE order_id = ?",
+                (status, external_id, order_id),
+            )
+
+    def finalize_buy_order(
+        self,
+        order_id: str,
+        external_id: str | None,
+        *,
+        target_exit_eur: float,
+        current_floor_eur: float,
+    ) -> str:
+        """Mark a buy order filled and create its open position (idempotent)."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Order {order_id} not found")
+                if row["status"] == "filled" and row["position_id"]:
+                    conn.execute("COMMIT")
+                    return str(row["position_id"])
+                position_id = str(row["position_id"] or f"pos-{order_id}")
+                conn.execute(
+                    """
+                    UPDATE orders SET status = 'filled', external_id = ?, position_id = ?
+                    WHERE order_id = ?
+                    """,
+                    (external_id, position_id, order_id),
+                )
+                now = utc_now().isoformat()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO positions (
+                        position_id, mode, card_slug, player_slug, club_slug, league_slug, rarity,
+                        entry_price_eur, entry_fee_eur, target_exit_eur, current_floor_eur, status,
+                        opened_at, in_season, order_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                    """,
+                    (
+                        position_id,
+                        row["mode"],
+                        row["card_slug"],
+                        row["player_slug"],
+                        row["club_slug"],
+                        row["league_slug"],
+                        row["rarity"],
+                        float(row["price_eur"]),
+                        float(row["fee_eur"] or 0.0),
+                        target_exit_eur,
+                        current_floor_eur,
+                        now,
+                        row["in_season"],
+                        order_id,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return position_id
+            except sqlite3.Error:
+                conn.execute("ROLLBACK")
+                raise
+
+    def resolve_unknown_order(
+        self,
+        order_id: str,
+        outcome: str,
+        *,
+        target_exit_eur: float | None = None,
+        current_floor_eur: float | None = None,
+        min_submitting_age_minutes: float = 10.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Resolve an 'unknown' order or a stale crashed 'submitting' order."""
+        return resolve_unknown_order(
+            self,
+            order_id,
+            outcome,
+            target_exit_eur=target_exit_eur,
+            current_floor_eur=current_floor_eur,
+            min_submitting_age_minutes=min_submitting_age_minutes,
+            now=now,
+        )
+
+    def get_daily_stats(
+        self,
+        mode: str,
+        day_utc: datetime | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, float | int]:
+        if conn is not None:
+            return compute_daily_stats(conn, mode, day_utc)
+        with self.connect() as own_conn:
+            return compute_daily_stats(own_conn, mode, day_utc)
+
+    def get_concentration_exposure(
+        self, mode: str, conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any]:
+        if conn is not None:
+            return compute_concentration_exposure(conn, mode)
+        with self.connect() as own_conn:
+            return compute_concentration_exposure(own_conn, mode)
 
     def get_open_positions(self, mode: str) -> list[dict[str, Any]]:
+        modes = pool_modes(mode)
+        if len(modes) == 1:
+            where = "mode = ?"
+            params: tuple[str, ...] = modes
+        else:
+            where = f"mode IN ({','.join('?' for _ in modes)})"
+            params = modes
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM positions WHERE mode = ? AND status = 'open' ORDER BY opened_at ASC",
-                (mode,),
+                f"SELECT * FROM positions WHERE {where} AND status = 'open' ORDER BY opened_at ASC",
+                params,
             ).fetchall()
         return [dict(r) for r in rows]
 
     def get_closed_positions(self, mode: str) -> list[dict[str, Any]]:
+        modes = pool_modes(mode)
+        if len(modes) == 1:
+            where = "mode = ?"
+            params: tuple[str, ...] = modes
+        else:
+            where = f"mode IN ({','.join('?' for _ in modes)})"
+            params = modes
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM positions WHERE mode = ? AND status = 'closed' ORDER BY closed_at DESC",
-                (mode,),
+                f"SELECT * FROM positions WHERE {where} AND status = 'closed' ORDER BY closed_at DESC",
+                params,
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -377,7 +706,9 @@ class Database:
     def record_api_error(self, reason: str, threshold: int) -> dict[str, Any]:
         now = utc_now().isoformat()
         with self.connect() as conn:
-            row = conn.execute("SELECT consecutive_api_errors, tripped FROM circuit_breaker_state WHERE id = 1").fetchone()
+            row = conn.execute(
+                "SELECT consecutive_api_errors, tripped FROM circuit_breaker_state WHERE id = 1"
+            ).fetchone()
             count = int(row["consecutive_api_errors"]) + 1
             tripped = 1 if (count >= threshold or int(row["tripped"]) == 1) else 0
             conn.execute(

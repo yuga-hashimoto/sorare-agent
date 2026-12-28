@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
+import sys
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from sorare_agent.api.actioncable import ActionCableWatcher
-from sorare_agent.api.graphql_client import SorareGraphQLClient
+from sorare_agent.api.graphql_client import SorareAPIError, SorareGraphQLClient
+from sorare_agent.api.money import amount_to_eur, reference_currency
 from sorare_agent.api.queries import (
     LIVE_SINGLE_SALE_OFFERS_QUERY,
     SUBSCRIPTION_ANY_CARD_UPDATED,
@@ -38,6 +41,9 @@ from sorare_agent.safety.audit import AuditLogger
 from sorare_agent.safety.guardrails import HardGuardrails
 from sorare_agent.services.sync import (
     approve_pending_intent,
+    fetch_exchange_rates,
+    fetch_player_floor,
+    reconcile_unknown_order,
     run_lineup_check,
     settle_paper_positions,
     sync_news_signals,
@@ -48,6 +54,13 @@ from sorare_agent.storage.db import Database
 from sorare_agent.trading.inventory import audit_inventory
 from sorare_agent.trading.paper_broker import PaperBroker
 from sorare_agent.trading.valuation import build_buy_intent, evaluate_listing
+
+logger = logging.getLogger(__name__)
+
+
+def _stdin_is_tty() -> bool:
+    isatty = getattr(sys.stdin, "isatty", None)
+    return bool(isatty and isatty())
 
 
 def _bootstrap(
@@ -62,6 +75,12 @@ def _bootstrap(
     broker = PaperBroker(cfg, db, guardrails, audit)
     exec_client = SorareGraphQLClient(cfg, db=db, use_exec_credentials=True) if with_exec_client else None
     executor = OrderExecutor(cfg, db, guardrails, audit, broker, exec_client=exec_client)
+    unresolved = db.get_unresolved_orders()
+    if unresolved:
+        logger.warning(
+            "Unresolved orders need reconciliation: %s",
+            ", ".join(f"{o['order_id']}({o['status']})" for o in unresolved),
+        )
     return cfg, db, audit, guardrails, broker, executor
 
 
@@ -78,10 +97,14 @@ def _collect_tracked_players(db: Database, cfg: AgentConfig, explicit_csv: str =
 
 async def _cmd_scan(cfg: AgentConfig, db: Database, executor: OrderExecutor, limit: int) -> None:
     client = SorareGraphQLClient(cfg, db=db)
-    data = await client.execute(LIVE_SINGLE_SALE_OFFERS_QUERY, {"first": limit, "sport": cfg.sport})
+    rarity = Rarity(cfg.rarity)
+    rates = await fetch_exchange_rates(client)
+    page_size = client.offer_page_size(limit)
+    data = await client.execute(LIVE_SINGLE_SALE_OFFERS_QUERY, {"first": page_size, "sport": cfg.sport})
     nodes = (data.get("tokens") or {}).get("liveSingleSaleOffers", {}).get("nodes") or []
     scanned = 0
     candidates = 0
+    errors: list[dict[str, Any]] = []
     for node in nodes:
         cards = (node.get("senderSide") or {}).get("anyCards") or []
         if len(cards) != 1:
@@ -90,14 +113,27 @@ async def _cmd_scan(cfg: AgentConfig, db: Database, executor: OrderExecutor, lim
         if str(card.get("rarityTyped", "")).lower() != cfg.rarity:
             continue
         amounts = (node.get("receiverSide") or {}).get("amounts") or {}
-        eur_cents = amounts.get("eurCents")
-        if not eur_cents:
+        price_eur = amount_to_eur(amounts, rates)
+        if price_eur is None:
+            errors.append({"listing_id": node.get("id"), "error": "amount not convertible to EUR"})
             continue
-        price_eur = float(eur_cents) / 100.0
         player = card.get("anyPlayer") or {}
         team = card.get("anyTeam") or {}
         player_slug = str(player.get("slug") or "unknown")
-        floor = db.get_latest_floor(player_slug, Rarity(cfg.rarity)) or price_eur
+        raw_in_season = card.get("inSeasonEligible")
+        in_season = bool(raw_in_season) if raw_in_season is not None else True
+        floor = db.get_latest_floor(player_slug, rarity, in_season)
+        if floor is None:
+            try:
+                floor_info = await fetch_player_floor(client, db, player_slug, rarity, in_season, rates)
+            except SorareAPIError as exc:
+                logger.warning("Floor fetch failed for %s: %s", player_slug, exc)
+                errors.append({"player_slug": player_slug, "error": str(exc)})
+                floor_info = None
+            if floor_info is not None:
+                floor = float(floor_info["price_eur"])
+        flow_floor = floor if floor is not None else price_eur
+        currency = reference_currency(amounts) or SupportedCurrency.EUR
         listing = MarketListing(
             listing_id=str(node["id"]),
             listing_type="single_sale_offer",
@@ -106,15 +142,16 @@ async def _cmd_scan(cfg: AgentConfig, db: Database, executor: OrderExecutor, lim
             player_slug=player_slug,
             player_name=str(player.get("displayName") or player_slug),
             club_slug=str(team.get("slug") or "unknown"),
-            rarity=Rarity(cfg.rarity),
+            rarity=rarity,
             season_year=int(card.get("seasonYear") or 2026),
-            in_season=bool(card.get("inSeasonEligible", True)),
+            in_season=in_season,
             ask_price_eur=price_eur,
-            floor_price_eur=min(floor, price_eur),
+            currency=currency,
+            floor_price_eur=min(flow_floor, price_eur),
         )
         db.record_listing(listing)
         scanned += 1
-        sales = db.get_recent_sales(player_slug, Rarity(cfg.rarity), days=30)
+        sales = db.get_recent_sales(player_slug, rarity, in_season=in_season, days=30)
         signals = db.get_active_signals(player_slug)
         val = evaluate_listing(listing, sales, cfg, signals)
         if val.passed:
@@ -125,7 +162,17 @@ async def _cmd_scan(cfg: AgentConfig, db: Database, executor: OrderExecutor, lim
                 rationale=f"Automated scan passed EV filter (net +€{val.net_expected_profit_eur:.2f}, ROI {val.expected_roi:.1%})",
             )
             await executor.process_intent(intent, actor="cli:scan")
-    print(json.dumps({"scanned_limited": scanned, "passed_ev_candidates": candidates, "mode": cfg.mode.value}, indent=2))
+    print(
+        json.dumps(
+            {
+                "scanned_limited": scanned,
+                "passed_ev_candidates": candidates,
+                "errors": errors,
+                "mode": cfg.mode.value,
+            },
+            indent=2,
+        )
+    )
 
 
 async def _cmd_watch(cfg: AgentConfig, db: Database, max_events: int | None) -> None:
@@ -143,17 +190,14 @@ async def _cmd_report(cfg: AgentConfig, db: Database, broker: PaperBroker, perio
     summary = broker.performance_summary()
     inventory = audit_inventory(cfg, db)
     owned = db.get_owned_cards(Rarity(cfg.rarity))
-    comp = CompetitionSpec(
-        leaderboard_id="limited-all-star",
-        slug="limited-all-star",
-        display_name="Limited All-Star",
-        allowed_rarities=[Rarity(cfg.rarity)],
-    )
-    lineups = optimize_lineups(owned, [comp]) if owned else []
+    comps = db.get_competitions()
+    lineups = optimize_lineups(owned, comps) if owned and comps else []
     md = render_performance_report(period, cfg, summary, inventory, lineups=lineups)
     local = LocalMarkdownNotifier(cfg.reports_dir)
     path = await local.send(f"{period}_report", md)
     result: dict[str, Any] = {"report_path": path, "summary": summary}
+    if not comps:
+        result["message"] = "No synced competitions stored; lineup optimization skipped."
     if notify_webhook and cfg.webhook_url:
         wh = WebhookNotifier(cfg.webhook_url, cfg.webhook_type)
         result["webhook"] = await wh.send(f"Sorare {period.title()} Report", md)
@@ -172,6 +216,8 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
                 rarity=Rarity.LIMITED,
                 price_eur=price,
                 currency=SupportedCurrency.EUR,
+                deal_type="TokenOffer",
+                in_season=True,
                 sold_at=now - timedelta(days=idx + 1),
             )
         )
@@ -184,6 +230,8 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
                 rarity=Rarity.LIMITED,
                 price_eur=price,
                 currency=SupportedCurrency.EUR,
+                deal_type="TokenOffer",
+                in_season=True,
                 sold_at=now - timedelta(days=idx + 2),
             )
         )
@@ -218,7 +266,7 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
 
     val = evaluate_listing(
         listing,
-        db.get_recent_sales("takefusa-kubo", Rarity.LIMITED),
+        db.get_recent_sales("takefusa-kubo", Rarity.LIMITED, in_season=True),
         cfg,
         db.get_active_signals("takefusa-kubo"),
     )
@@ -305,9 +353,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("pending", help="List TradeIntents awaiting human approval in MODE=approval")
 
-    p_app = sub.add_parser("approve", help="Approve and execute a staged MODE=approval TradeIntent")
+    p_app = sub.add_parser("approve", help="Approve and execute a staged MODE=approval TradeIntent (TTY prompt)")
     p_app.add_argument("intent_id", help="TradeIntent ID to approve")
-    p_app.add_argument("--confirm-phrase", required=True, help="Exact string 'APPROVE:<intent_id>'")
+
+    p_rec = sub.add_parser("reconcile", help="Resolve an 'unknown' order after manual reconciliation (TTY only)")
+    p_rec.add_argument("order_id", help="Unknown order ID to resolve")
+    p_rec.add_argument("--outcome", required=True, choices=["filled", "failed"])
 
     p_rep = sub.add_parser("report", help="Generate daily or weekly Markdown report")
     p_rep.add_argument("period", choices=["daily", "weekly"])
@@ -327,6 +378,63 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    approve_phrase = ""
+    lineup_phrase = ""
+    if args.command == "approve":
+        if not _stdin_is_tty():
+            print(
+                json.dumps(
+                    {
+                        "executed": False,
+                        "status": "rejected",
+                        "reasons": ["approve requires an interactive TTY prompt (stdin is not a TTY)"],
+                    },
+                    indent=2,
+                )
+            )
+            return
+        expected = f"APPROVE:{args.intent_id}"
+        approve_phrase = input(f"Type '{expected}' to approve TradeIntent {args.intent_id}: ")
+    elif args.command == "reconcile":
+        if not _stdin_is_tty():
+            print(
+                json.dumps(
+                    {
+                        "resolved": False,
+                        "status": "rejected",
+                        "reasons": ["reconcile requires an interactive TTY (stdin is not a TTY)"],
+                    },
+                    indent=2,
+                )
+            )
+            return
+    elif args.command == "lineup-check" and args.approved:
+        if not _stdin_is_tty():
+            print(
+                json.dumps(
+                    {
+                        "executed": False,
+                        "status": "rejected",
+                        "reasons": ["--approved requires an interactive TTY confirmation prompt"],
+                    },
+                    indent=2,
+                )
+            )
+            return
+        lineup_phrase = input("Type 'APPROVE' to confirm live lineup submission: ")
+        if lineup_phrase.strip().upper() not in {"APPROVE", "APPROVE_LIVE_LINEUP", "YES", "Y"}:
+            print(
+                json.dumps(
+                    {
+                        "executed": False,
+                        "status": "rejected",
+                        "reasons": ["Lineup approval phrase mismatch"],
+                    },
+                    indent=2,
+                )
+            )
+            return
+
     need_exec = args.command in ("approve",) or (args.command == "lineup-check" and getattr(args, "submit_live", False))
     cfg, db, audit, guardrails, broker, executor = _bootstrap(with_exec_client=need_exec)
 
@@ -339,6 +447,7 @@ def main(argv: list[str] | None = None) -> None:
                     "auto_double_lock_open": cfg.is_auto_double_locked_open,
                     "circuit_breaker": db.get_circuit_breaker(),
                     "daily_stats": db.get_daily_stats(cfg.mode.value),
+                    "unresolved_orders": db.get_unresolved_orders(),
                 },
                 indent=2,
             )
@@ -363,10 +472,11 @@ def main(argv: list[str] | None = None) -> None:
         res = asyncio.run(sync_news_signals(provider, db, audit, cfg.mode.value, players))
         print(json.dumps(res, indent=2, default=str))
     elif args.command == "paper-settle":
-        client = None if args.offline else SorareGraphQLClient(cfg, db=db)
-        res = asyncio.run(settle_paper_positions(db, broker, cfg, client=client))
+        settle_client: SorareGraphQLClient | None = None if args.offline else SorareGraphQLClient(cfg, db=db)
+        res = asyncio.run(settle_paper_positions(db, broker, cfg, client=settle_client))
         print(json.dumps(res, indent=2, default=str))
     elif args.command == "lineup-check":
+        human_approved = bool(args.approved and lineup_phrase.strip())
         res = asyncio.run(
             run_lineup_check(
                 cfg,
@@ -376,7 +486,7 @@ def main(argv: list[str] | None = None) -> None:
                 broker,
                 exec_client=executor.exec_client,
                 submit_live=args.submit_live,
-                human_approved=args.approved,
+                human_approved=human_approved,
                 confirm_immediately=args.confirm,
                 notify_webhook=args.webhook,
             )
@@ -388,9 +498,21 @@ def main(argv: list[str] | None = None) -> None:
                 "SELECT intent_id, action, card_slug, player_slug, price_eur, expected_profit_eur, expected_roi, status, created_at "
                 "FROM trade_intents WHERE status = 'pending_approval' ORDER BY created_at DESC LIMIT 25"
             ).fetchall()
-        print(json.dumps({"mode": cfg.mode.value, "pending": [dict(r) for r in rows]}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "mode": cfg.mode.value,
+                    "pending": [dict(r) for r in rows],
+                    "unresolved_orders": db.get_unresolved_orders(),
+                },
+                indent=2,
+            )
+        )
     elif args.command == "approve":
-        res = asyncio.run(approve_pending_intent(args.intent_id, args.confirm_phrase, cfg, db, executor, audit))
+        res = asyncio.run(approve_pending_intent(args.intent_id, approve_phrase, cfg, db, executor, audit))
+        print(json.dumps(res, indent=2, default=str))
+    elif args.command == "reconcile":
+        res = reconcile_unknown_order(args.order_id, args.outcome, cfg, db, audit)
         print(json.dumps(res, indent=2, default=str))
     elif args.command == "report":
         asyncio.run(_cmd_report(cfg, db, broker, args.period, args.webhook))

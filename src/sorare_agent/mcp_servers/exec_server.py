@@ -18,13 +18,19 @@ from sorare_agent.api.graphql_client import SorareGraphQLClient
 from sorare_agent.config import AgentConfig
 from sorare_agent.context.base import parse_llm_signal_json
 from sorare_agent.execution.executor import OrderExecutor
-from sorare_agent.models import Rarity, SupportedCurrency, TradeAction, TradeIntent
+from sorare_agent.models import (
+    MarketListing,
+    Rarity,
+    SupportedCurrency,
+    TradeAction,
+    TradeIntent,
+)
 from sorare_agent.safety.audit import AuditLogger
 from sorare_agent.safety.guardrails import HardGuardrails
 from sorare_agent.secrets import redact_secrets
-from sorare_agent.services.sync import approve_pending_intent as _approve_intent_service
 from sorare_agent.storage.db import Database
 from sorare_agent.trading.paper_broker import PaperBroker
+from sorare_agent.trading.valuation import evaluate_listing
 
 mcp = _BaseMCP("sorare-exec")
 
@@ -80,54 +86,88 @@ async def submit_trade_intent(
     card_slug: str,
     player_slug: str,
     price_eur: float,
-    market_median_eur: float,
-    market_floor_eur: float,
-    reason: str,
+    market_median_eur: float | str = 0.0,
+    market_floor_eur: float = 0.0,
+    reason: str = "",
     rarity: str = "limited",
     asset_id: str = "",
     club_slug: str = "unknown",
     league_slug: str = "unknown",
+    in_season: bool = True,
+    offer_id: str | None = None,
+    auction_id: str | None = None,
     expected_profit_eur: float = 0.0,
     expected_roi: float = 0.0,
     fee_eur: float = 0.0,
-    offer_id: str | None = None,
-    auction_id: str | None = None,
 ) -> str:
-    """Submit a structured TradeIntent JSON through HardGuardrails.
+    """Submit a TradeIntent using fresh DB market evidence (caller price fields are ignored)."""
+    # Support both old (median, floor, reason) and new (reason, ...) positional call styles
+    if isinstance(market_median_eur, str) and not reason:
+        reason = market_median_eur
+        market_median_eur = 0.0
+    _ = (market_median_eur, market_floor_eur, expected_profit_eur, expected_roi, fee_eur)
+    reason = reason or "MCP trade intent"
+    cfg, db, _, executor = _build_runtime(with_exec_client=True)
+    rarity_obj = Rarity(rarity.lower())
+    max_age_hours = cfg.effective_max_evidence_age_hours
+    evidence = db.get_market_evidence(
+        player_slug,
+        rarity_obj,
+        bool(in_season),
+        max_age_hours=max_age_hours,
+    )
+    reasons: list[str] = []
+    if not evidence["sales"]:
+        reasons.append(
+            f"No fresh secondary sales evidence for {player_slug} ({rarity_obj.value}, in_season={bool(in_season)}) "
+            f"within max evidence age {max_age_hours}h"
+        )
+    if evidence["floor"] is None:
+        reasons.append(
+            f"No fresh floor snapshot evidence for {player_slug} ({rarity_obj.value}, in_season={bool(in_season)}) "
+            f"within max evidence age {max_age_hours}h"
+        )
+    if reasons:
+        return _safe_json({"executed": False, "status": "rejected", "reasons": reasons})
 
-    In MODE=paper: executes simulated paper trade only.
-    In MODE=approval: stages pending approval only (human_approved=False).
-    In MODE=auto: executes only if double-lock and all guardrails pass.
-    """
-    _, _, _, executor = _build_runtime(with_exec_client=True)
+    action_obj = TradeAction(action.upper())
+    listing = MarketListing(
+        listing_id=offer_id or auction_id or card_slug,
+        listing_type="single_sale_offer" if action_obj == TradeAction.BUY_OFFER else "auction",
+        card_slug=card_slug,
+        asset_id=asset_id,
+        player_slug=player_slug,
+        player_name=player_slug,
+        club_slug=club_slug,
+        league_slug=league_slug,
+        rarity=rarity_obj,
+        in_season=bool(in_season),
+        ask_price_eur=price_eur,
+        currency=SupportedCurrency.EUR,
+        floor_price_eur=float(evidence["floor"]),
+    )
+    valuation = evaluate_listing(listing, evidence["sales"], cfg, db.get_active_signals(player_slug))
     intent = TradeIntent(
-        action=TradeAction(action.upper()),
+        action=action_obj,
         card_slug=card_slug,
         asset_id=asset_id,
         player_slug=player_slug,
         club_slug=club_slug,
         league_slug=league_slug,
-        rarity=Rarity(rarity.lower()),
+        rarity=rarity_obj,
         price_eur=price_eur,
         currency=SupportedCurrency.EUR,
-        market_median_eur=market_median_eur,
-        market_floor_eur=market_floor_eur,
-        expected_profit_eur=expected_profit_eur,
-        expected_roi=expected_roi,
-        fee_eur=fee_eur,
+        in_season=bool(in_season),
+        market_median_eur=valuation.median_sale_eur,
+        market_floor_eur=float(evidence["floor"]),
+        expected_profit_eur=valuation.net_expected_profit_eur,
+        expected_roi=valuation.expected_roi,
+        fee_eur=valuation.fee_eur,
         offer_id=offer_id,
         auction_id=auction_id,
         reason=reason,
     )
     res = await executor.process_intent(intent, human_approved=False, actor="mcp:sorare-exec")
-    return _safe_json(res)
-
-
-@mcp.tool()
-async def approve_pending_intent(intent_id: str, confirm_phrase: str) -> str:
-    """Approve and execute a staged MODE=approval TradeIntent (requires exact 'APPROVE:<intent_id>')."""
-    cfg, db, audit, executor = _build_runtime(with_exec_client=True)
-    res = await _approve_intent_service(intent_id, confirm_phrase, cfg, db, executor, audit)
     return _safe_json(res)
 
 

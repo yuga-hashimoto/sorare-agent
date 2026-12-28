@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Iterable
+from collections.abc import Iterable
 
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.optimize import Bounds, LinearConstraint, milp  # type: ignore[import-untyped]
 
 from sorare_agent.models import (
     CompetitionSpec,
@@ -49,9 +49,7 @@ def is_card_eligible(card: OwnedCard, comp: CompetitionSpec) -> bool:
         return False
     if comp.allowed_leagues and card.league_slug not in comp.allowed_leagues:
         return False
-    if card.position not in set(comp.positions) | set(comp.extra_slot_positions):
-        return False
-    return True
+    return card.position in set(comp.positions) | set(comp.extra_slot_positions)
 
 
 def optimize_lineups(
@@ -305,7 +303,7 @@ def find_upgrade_targets(
             club_slug=listing.club_slug,
             league_slug=listing.league_slug,
             season_year=listing.season_year,
-            in_season=listing.in_season,
+            in_season=True if listing.in_season is None else bool(listing.in_season),
             l5_avg=proj_score,
             l15_avg=proj_score,
             projected_score=proj_score,

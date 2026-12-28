@@ -38,6 +38,28 @@ class AgentConfig(BaseModel):
     max_consecutive_api_errors: int = Field(default=5, ge=1)
     anomaly_price_deviation_ratio: float = Field(default=0.60, gt=0.0, lt=1.0)
 
+    # Staged approval lifetime and maximum age of DB evidence trusted by MCP intents
+    pending_intent_ttl_minutes: float = Field(default=10.0, gt=0)
+    max_evidence_age_hours: float = Field(default=72.0, gt=0)
+    max_evidence_age_days: float | None = Field(default=None, gt=0)
+    stuck_order_ttl_minutes: float = Field(default=10.0, gt=0)
+
+    # Pre-signing authorization amount sanity tolerance (default 3% over intent price)
+    authorization_amount_tolerance_ratio: float = Field(default=0.03, ge=0.0, lt=1.0)
+    max_authorization_overage_ratio: float | None = Field(default=None, ge=0.0, lt=1.0)
+
+    @property
+    def effective_max_evidence_age_hours(self) -> float:
+        if self.max_evidence_age_days is not None:
+            return float(self.max_evidence_age_days) * 24.0
+        return float(self.max_evidence_age_hours)
+
+    @property
+    def effective_authorization_tolerance_ratio(self) -> float:
+        if self.max_authorization_overage_ratio is not None:
+            return float(self.max_authorization_overage_ratio)
+        return float(self.authorization_amount_tolerance_ratio)
+
     # Portfolio & inventory concentration limits
     max_holding_days: int = Field(default=21, ge=1)
     max_per_player_eur: float = Field(default=25.0, gt=0)
@@ -86,7 +108,7 @@ class AgentConfig(BaseModel):
         )
 
     @classmethod
-    def from_env(cls, env_file: Path | None = None) -> "AgentConfig":
+    def from_env(cls, env_file: Path | None = None) -> AgentConfig:
         if env_file and env_file.exists():
             load_dotenv(env_file, override=False)
         else:
@@ -114,6 +136,17 @@ class AgentConfig(BaseModel):
             audit_log_path=Path(os.getenv("SORARE_AUDIT_LOG_PATH", "logs/audit.jsonl")),
             reports_dir=Path(os.getenv("SORARE_REPORTS_DIR", "reports")),
             kill_switch_file=Path(os.getenv("SORARE_KILL_SWITCH_FILE", "STOP")),
+            pending_intent_ttl_minutes=float(os.getenv("SORARE_PENDING_INTENT_TTL_MINUTES", "10")),
+            stuck_order_ttl_minutes=float(os.getenv("SORARE_STUCK_ORDER_TTL_MINUTES", "10")),
+            authorization_amount_tolerance_ratio=float(
+                os.getenv("SORARE_AUTHORIZATION_AMOUNT_TOLERANCE_RATIO", "0.03")
+            ),
+            max_evidence_age_hours=float(os.getenv("SORARE_MAX_EVIDENCE_AGE_HOURS", "72")),
+            max_evidence_age_days=(
+                float(os.environ["SORARE_MAX_EVIDENCE_AGE_DAYS"])
+                if os.getenv("SORARE_MAX_EVIDENCE_AGE_DAYS")
+                else None
+            ),
             webhook_url=os.getenv("SORARE_WEBHOOK_URL", "").strip(),
             webhook_type=os.getenv("SORARE_WEBHOOK_TYPE", "generic").strip().lower(),
             news_feed_urls=feeds,

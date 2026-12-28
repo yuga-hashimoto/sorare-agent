@@ -50,11 +50,24 @@ def test_hook_forces_ask_on_sorare_exec_mcp_calls() -> None:
     assert res["decision"] == "force_ask"
 
     res_cli_approve = _run_hook(
-        {"toolCall": {"name": "run_command", "args": {"CommandLine": ".venv/bin/sorare-agent approve id-1 --confirm-phrase APPROVE:id-1"}}}
+        {"toolCall": {"name": "run_command", "args": {"CommandLine": ".venv/bin/sorare-agent approve id-1"}}}
     )
-    assert res_cli_approve["decision"] == "force_ask"
+    assert res_cli_approve["decision"] == "deny"
 
     res_cli_lu = _run_hook(
         {"toolCall": {"name": "run_command", "args": {"CommandLine": ".venv/bin/sorare-agent lineup-check --submit-live"}}}
     )
     assert res_cli_lu["decision"] == "force_ask"
+
+
+def test_hook_denies_agent_run_approve_resume_and_approved_flag() -> None:
+    for cmd in (
+        "sorare-agent approve intent-1",
+        ".venv/bin/sorare-agent approve intent-1",
+        "sorare-agent resume",
+        "sorare-agent lineup-check --approved",
+        "sorare-agent lineup-check --submit-live --approved",
+        "python -m sorare_agent.cli approve intent-1",
+    ):
+        res = _run_hook({"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+        assert res["decision"] == "deny", (cmd, res)

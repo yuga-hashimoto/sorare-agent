@@ -140,6 +140,7 @@ def build_buy_intent(
         rarity=listing.rarity,
         price_eur=listing.ask_price_eur,
         currency=listing.currency,
+        in_season=listing.in_season,
         market_median_eur=valuation.median_sale_eur,
         market_floor_eur=valuation.floor_price_eur,
         expected_profit_eur=valuation.net_expected_profit_eur,

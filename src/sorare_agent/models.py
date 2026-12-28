@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal
 from uuid import uuid4
@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class Rarity(StrEnum):
@@ -73,6 +73,10 @@ class NewsSignal(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+SECONDARY_DEAL_TYPE = "TokenOffer"
+PRIMARY_DEAL_TYPE = "TokenPrimaryOffer"
+
+
 class SaleRecord(BaseModel):
     sale_id: str
     player_slug: str
@@ -80,7 +84,8 @@ class SaleRecord(BaseModel):
     rarity: Rarity = Rarity.LIMITED
     price_eur: float = Field(gt=0)
     currency: SupportedCurrency = SupportedCurrency.EUR
-    deal_type: str = "single_sale_offer"
+    deal_type: str = ""  # raw deal.__typename; unknown types are not secondary
+    in_season: bool | None = None
     sold_at: datetime
 
 
@@ -96,7 +101,7 @@ class MarketListing(BaseModel):
     position: Position = Position.UNKNOWN
     rarity: Rarity = Rarity.LIMITED
     season_year: int = 2026
-    in_season: bool = True
+    in_season: bool | None = True
     ask_price_eur: float = Field(gt=0)
     currency: SupportedCurrency = SupportedCurrency.EUR
     floor_price_eur: float = Field(gt=0)
@@ -144,6 +149,7 @@ class TradeIntent(BaseModel):
     rarity: Rarity = Rarity.LIMITED
     price_eur: float = Field(gt=0)
     currency: SupportedCurrency = SupportedCurrency.EUR
+    in_season: bool | None = True
     market_median_eur: float = Field(gt=0)
     market_floor_eur: float = Field(gt=0)
     expected_profit_eur: float = 0.0

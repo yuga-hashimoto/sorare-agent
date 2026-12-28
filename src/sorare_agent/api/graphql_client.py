@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 
@@ -102,6 +104,15 @@ class SorareGraphQLClient:
         self._transport = transport
         self._sleep = sleep_fn
 
+    @property
+    def has_api_key(self) -> bool:
+        return bool(self.secrets.get("SORARE_API_KEY"))
+
+    def offer_page_size(self, requested: int) -> int:
+        """Anonymous complexity limit (500) requires page size <= 8 for offers."""
+        size = max(1, int(requested))
+        return size if self.has_api_key else min(size, 8)
+
     def _build_headers(self) -> dict[str, str]:
         headers = {
             "content-type": "application/json",
@@ -149,13 +160,27 @@ class SorareGraphQLClient:
         query: str,
         variables: dict[str, Any] | None = None,
         max_retries: int = 3,
+        *,
+        retry: bool | None = None,
     ) -> dict[str, Any]:
-        raw_payload = self.validate_request(query, variables)
+        effective_variables = dict(variables) if isinstance(variables, dict) else variables
+        if (
+            isinstance(effective_variables, dict)
+            and "liveSingleSaleOffers" in query
+            and not self.has_api_key
+        ):
+            first = effective_variables.get("first")
+            if isinstance(first, int) and first > 8:
+                effective_variables["first"] = 8
+        raw_payload = self.validate_request(query, effective_variables)
         headers = self._build_headers()
+        mutation = bool(re.search(r"(^|\s)mutation\s", query, re.IGNORECASE))
+        allow_retry = (not mutation) if retry is None else retry
 
         async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
             last_error: Exception | None = None
-            for attempt in range(max_retries + 1):
+            attempts = max_retries + 1 if allow_retry else 1
+            for attempt in range(attempts):
                 await self.limiter.acquire()
                 try:
                     resp = await client.post(self.config.graphql_url, content=raw_payload, headers=headers)
@@ -163,7 +188,7 @@ class SorareGraphQLClient:
                     last_error = exc
                     if self.db:
                         self.db.record_api_error(f"HTTP transport error: {exc}", self.config.max_consecutive_api_errors)
-                    if attempt < max_retries:
+                    if allow_retry and attempt < attempts - 1:
                         await self._sleep((2**attempt) + random.uniform(0.05, 0.35))
                         continue
                     raise SorareAPIError(f"Network error after retries: {exc}") from exc
@@ -179,8 +204,8 @@ class SorareGraphQLClient:
                     raise SorareAPIError("HTTP 413 Payload Too Large - split query or reduce fields", status_code=413)
 
                 if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", str(2 ** (attempt + 1))))
-                    if attempt < max_retries:
+                    if allow_retry and attempt < attempts - 1:
+                        retry_after = float(resp.headers.get("Retry-After", str(2 ** (attempt + 1))))
                         await self._sleep(min(retry_after, 60.0))
                         continue
                     if self.db:
@@ -190,12 +215,26 @@ class SorareGraphQLClient:
                 if resp.status_code >= 500:
                     if self.db:
                         self.db.record_api_error(f"HTTP {resp.status_code}", self.config.max_consecutive_api_errors)
-                    if attempt < max_retries:
+                    if allow_retry and attempt < attempts - 1:
                         await self._sleep((2**attempt) + random.uniform(0.1, 0.5))
                         continue
                     raise SorareAPIError(f"Server error HTTP {resp.status_code}", status_code=resp.status_code)
 
-                body = resp.json()
+                if resp.status_code >= 400:
+                    raise SorareAPIError(f"HTTP {resp.status_code} client error", status_code=resp.status_code)
+
+                try:
+                    body = resp.json()
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise SorareAPIError(
+                        f"Invalid JSON response (HTTP {resp.status_code}): {exc}",
+                        status_code=resp.status_code,
+                    ) from exc
+                if not isinstance(body, dict):
+                    raise SorareAPIError(
+                        f"Unexpected non-object JSON response (HTTP {resp.status_code})",
+                        status_code=resp.status_code,
+                    )
                 errors = body.get("errors") or []
                 if errors:
                     joined = "; ".join(str(e.get("message", e)) for e in errors)

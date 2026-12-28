@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import logging
+from datetime import datetime, timedelta
 from typing import Any
 
-from sorare_agent.api.graphql_client import SorareGraphQLClient
+from sorare_agent.api.graphql_client import SorareAPIError, SorareGraphQLClient
+from sorare_agent.api.money import (
+    amount_to_eur,
+    extract_exchange_rates,
+    reference_currency,
+)
 from sorare_agent.api.queries import (
-    LIVE_SINGLE_SALE_OFFERS_QUERY,
+    CONFIG_QUERY,
     MY_OWNED_CARDS_QUERY,
+    PLAYER_FLOOR_QUERY,
     PLAYER_TOKEN_PRICES_QUERY,
     UPCOMING_SO5_LEADERBOARDS_QUERY,
 )
@@ -38,6 +45,12 @@ from sorare_agent.storage.db import Database
 from sorare_agent.trading.inventory import audit_inventory
 from sorare_agent.trading.paper_broker import PaperBroker
 
+logger = logging.getLogger(__name__)
+
+SEASON_ELIGIBILITIES = ("IN_SEASON", "CLASSIC")
+FOOTBALL_LEADERBOARD_PREFIX = "football-"
+LEADERBOARD_MAX_PAGES = 10
+
 
 def _parse_position(raw: str | None) -> Position:
     if not raw:
@@ -57,46 +70,174 @@ def _parse_rarity(raw: str | None, default: Rarity = Rarity.LIMITED) -> Rarity:
         return default
 
 
+def _parse_datetime(raw: Any) -> datetime:
+    if not raw:
+        return utc_now()
+    text = str(raw).strip()
+    parsed = datetime.fromisoformat(text)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=utc_now().tzinfo)
+
+
+def _circuit_breaker_tripped(db: Database) -> bool:
+    return int(db.get_circuit_breaker().get("tripped", 0)) == 1
+
+
+async def fetch_exchange_rates(client: SorareGraphQLClient) -> dict[str, Any]:
+    """Fetch and normalize config.exchangeRate.rates; returns {} on failure."""
+    try:
+        data = await client.execute(CONFIG_QUERY)
+    except SorareAPIError as exc:
+        logger.warning("Could not fetch exchange rates: %s", exc)
+        return {}
+    return extract_exchange_rates(data)
+
+
+async def fetch_player_floor(
+    client: SorareGraphQLClient,
+    db: Database,
+    player_slug: str,
+    rarity: Rarity,
+    in_season: bool,
+    rates: dict[str, Any] | None = None,
+    *,
+    record: bool = True,
+) -> dict[str, Any] | None:
+    """Fetch latest floor for (player, rarity, season class) via anyPlayer.lowestPriceAnyCard."""
+    if _circuit_breaker_tripped(db):
+        return None
+    data = await client.execute(
+        PLAYER_FLOOR_QUERY,
+        {"playerSlug": player_slug, "rarity": rarity.value, "inSeason": bool(in_season)},
+    )
+    any_player = data.get("anyPlayer") or {}
+    card = any_player.get("lowestPriceAnyCard") or {}
+    offer = card.get("liveSingleSaleOffer") or {}
+    amounts = (offer.get("receiverSide") or {}).get("amounts") or {}
+    price_eur = amount_to_eur(amounts, rates)
+    if price_eur is None:
+        return None
+    raw_season = card.get("inSeasonEligible")
+    season_class = bool(raw_season) if raw_season is not None else bool(in_season)
+    currency = reference_currency(amounts) or SupportedCurrency.EUR
+    card_slug = str(card.get("slug") or "")
+    listing_id = str(offer["id"]) if offer.get("id") else None
+    if record:
+        db.record_floor_snapshot(
+            player_slug=player_slug,
+            rarity=rarity,
+            in_season=season_class,
+            floor_price_eur=price_eur,
+            card_slug=card_slug,
+            listing_id=listing_id,
+            currency=currency,
+        )
+    return {
+        "price_eur": price_eur,
+        "in_season": season_class,
+        "card_slug": card_slug,
+        "listing_id": listing_id,
+        "currency": currency,
+    }
+
+
 async def sync_player_prices(
     client: SorareGraphQLClient,
     db: Database,
     player_slugs: list[str],
     rarity: Rarity = Rarity.LIMITED,
     limit_per_player: int = 20,
-) -> dict[str, int]:
-    """Fetch recent sales via PLAYER_TOKEN_PRICES_QUERY and persist into market_sales."""
+) -> dict[str, Any]:
+    """Fetch recent secondary sales for both season classes and persist with deal type."""
     synced = 0
     errors = 0
-    for slug in dict.fromkeys(s for s in player_slugs if s and s != "unknown"):
-        try:
-            data = await client.execute(
-                PLAYER_TOKEN_PRICES_QUERY,
-                {"playerSlug": slug, "rarity": rarity.value, "first": limit_per_player},
-            )
+    error_details: list[dict[str, Any]] = []
+    rates = await fetch_exchange_rates(client)
+    from_iso = (utc_now() - timedelta(days=90)).isoformat()
+    unique_slugs = list(dict.fromkeys(s for s in player_slugs if s and s != "unknown"))
+
+    def record_error(detail: dict[str, Any]) -> None:
+        nonlocal errors
+        errors += 1
+        error_details.append(detail)
+        logger.warning("sync_player_prices error: %s", detail)
+
+    stop = False
+    for slug in unique_slugs:
+        if stop or _circuit_breaker_tripped(db):
+            break
+        for season_eligibility in SEASON_ELIGIBILITIES:
+            if _circuit_breaker_tripped(db):
+                stop = True
+                break
+            try:
+                data = await client.execute(
+                    PLAYER_TOKEN_PRICES_QUERY,
+                    {
+                        "playerSlug": slug,
+                        "rarity": rarity.value,
+                        "seasonEligibility": season_eligibility,
+                        "first": limit_per_player,
+                        "from": from_iso,
+                    },
+                )
+            except SorareAPIError as exc:
+                record_error({"player_slug": slug, "season": season_eligibility, "error": str(exc)})
+                if _circuit_breaker_tripped(db):
+                    stop = True
+                    break
+                continue
+            except (ValueError, TypeError) as exc:
+                record_error({"player_slug": slug, "season": season_eligibility, "error": str(exc)})
+                continue
+
             prices = (data.get("tokens") or {}).get("tokenPrices") or []
             for tp in prices:
-                amounts = tp.get("amounts") or {}
-                eur_cents = amounts.get("eurCents")
-                if not eur_cents:
-                    continue
-                card = tp.get("card") or {}
-                sold_at_raw = tp.get("date")
-                sold_at = datetime.fromisoformat(sold_at_raw.replace("Z", "+00:00")) if sold_at_raw else utc_now()
-                db.record_sale(
-                    SaleRecord(
-                        sale_id=str(tp["id"]),
-                        player_slug=slug,
-                        card_slug=str(card.get("slug") or f"{slug}-{rarity.value}"),
-                        rarity=rarity,
-                        price_eur=float(eur_cents) / 100.0,
-                        currency=SupportedCurrency.EUR,
-                        sold_at=sold_at,
+                try:
+                    amounts = tp.get("amounts") or {}
+                    price_eur = amount_to_eur(amounts, rates)
+                    if price_eur is None:
+                        record_error(
+                            {
+                                "player_slug": slug,
+                                "sale_id": tp.get("id"),
+                                "error": "amount not convertible to EUR",
+                            }
+                        )
+                        continue
+                    card = tp.get("card") or {}
+                    deal = tp.get("deal") or {}
+                    deal_type = str(deal.get("__typename") or "")
+                    raw_in_season = card.get("inSeasonEligible")
+                    in_season = (
+                        bool(raw_in_season)
+                        if raw_in_season is not None
+                        else season_eligibility == "IN_SEASON"
                     )
-                )
-                synced += 1
-        except Exception:
-            errors += 1
-    return {"players_queried": len(set(player_slugs)), "sales_recorded": synced, "errors": errors}
+                    currency = reference_currency(amounts) or SupportedCurrency.EUR
+                    inserted = db.record_sale(
+                        SaleRecord(
+                            sale_id=str(tp["id"]),
+                            player_slug=slug,
+                            card_slug=str(card.get("slug") or f"{slug}-{rarity.value}"),
+                            rarity=rarity,
+                            price_eur=price_eur,
+                            currency=currency,
+                            deal_type=deal_type,
+                            in_season=in_season,
+                            sold_at=_parse_datetime(tp.get("date")),
+                        )
+                    )
+                    if inserted:
+                        synced += 1
+                except (KeyError, TypeError, ValueError) as exc:
+                    record_error({"player_slug": slug, "sale_id": tp.get("id"), "error": str(exc)})
+
+    return {
+        "players_queried": len(set(player_slugs)),
+        "sales_recorded": synced,
+        "errors": errors,
+        "error_details": error_details,
+    }
 
 
 async def sync_owned_squad_and_gameweek(
@@ -105,7 +246,7 @@ async def sync_owned_squad_and_gameweek(
     rarity: Rarity = Rarity.LIMITED,
     max_pages: int = 10,
 ) -> dict[str, Any]:
-    """Sync owned Football cards and upcoming So5 Gameweek leaderboards into SQLite."""
+    """Sync owned Football cards and upcoming Football So5 leaderboards into SQLite."""
     owned_count = 0
     cursor: str | None = None
     for _ in range(max_pages):
@@ -113,8 +254,8 @@ async def sync_owned_squad_and_gameweek(
             MY_OWNED_CARDS_QUERY,
             {"first": 25, "after": cursor, "rarities": [rarity.value]},
         )
-        conn = (data.get("football") or {}).get("allCards") or {}
-        nodes = conn.get("nodes") or []
+        conn_data = (data.get("football") or {}).get("allCards") or {}
+        nodes = conn_data.get("nodes") or []
         for node in nodes:
             if node.get("sealed"):
                 continue
@@ -148,62 +289,72 @@ async def sync_owned_squad_and_gameweek(
             db.upsert_owned_card(card)
             owned_count += 1
 
-        page_info = conn.get("pageInfo") or {}
+        page_info = conn_data.get("pageInfo") or {}
         if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
             break
         cursor = str(page_info["endCursor"])
 
-    # Sync upcoming So5 leaderboards & Gameweek metadata
-    lb_data = await client.execute(
-        UPCOMING_SO5_LEADERBOARDS_QUERY,
-        {"first": 20, "rarities": [rarity.value.upper()]},
-    )
-    lb_nodes = (lb_data.get("so5") or {}).get("upcomingLeaderboardsPaginated", {}).get("nodes") or []
     competitions: list[CompetitionSpec] = []
     seen_fixtures: set[str] = set()
-
-    for lb in lb_nodes:
-        fixture = lb.get("so5Fixture") or {}
-        f_slug = fixture.get("slug")
-        if f_slug and f_slug not in seen_fixtures:
-            seen_fixtures.add(f_slug)
-            with db.connect() as conn:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO gameweeks (slug, game_week, start_date, end_date, cut_off_date, aasm_state, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(f_slug),
-                        int(fixture.get("gameWeek") or 0),
-                        str(fixture.get("startDate") or ""),
-                        str(fixture.get("endDate") or ""),
-                        str(fixture.get("cutOffDate") or lb.get("cutOffDate") or ""),
-                        str(fixture.get("aasmState") or "opened"),
-                        utc_now().isoformat(),
-                    ),
-                )
-
-        rules = lb.get("rules") or {}
-        age_rule = rules.get("age") or {}
-        same_club = rules.get("sameActiveClub") or {}
-        leagues = [str(lg["slug"]) for lg in (rules.get("leagues") or []) if lg.get("slug")]
-        raw_rarities = rules.get("rarities") or [rarity.value]
-        allowed_rarities = [_parse_rarity(r, rarity) for r in raw_rarities]
-
-        competitions.append(
-            CompetitionSpec(
-                leaderboard_id=str(lb["id"]),
-                slug=str(lb["slug"]),
-                display_name=str(lb.get("displayName") or lb["slug"]),
-                allowed_rarities=allowed_rarities,
-                max_age=int(age_rule["max"]) if age_rule.get("max") is not None else None,
-                allowed_leagues=leagues,
-                max_same_club=int(same_club["max"]) if same_club.get("max") is not None else None,
-                score_cap_l15=float(rules["sumOfAverageScores"]) if rules.get("sumOfAverageScores") else None,
-            )
+    lb_cursor: str | None = None
+    for _ in range(LEADERBOARD_MAX_PAGES):
+        lb_data = await client.execute(
+            UPCOMING_SO5_LEADERBOARDS_QUERY,
+            {"first": 20, "after": lb_cursor, "rarities": [rarity.value.upper()]},
         )
+        page = (lb_data.get("so5") or {}).get("upcomingLeaderboardsPaginated") or {}
+        lb_nodes = page.get("nodes") or []
+        for lb in lb_nodes:
+            slug = str(lb.get("slug") or "")
+            if not slug.startswith(FOOTBALL_LEADERBOARD_PREFIX):
+                continue
+            fixture = lb.get("so5Fixture") or {}
+            f_slug = fixture.get("slug")
+            if f_slug and f_slug not in seen_fixtures:
+                seen_fixtures.add(f_slug)
+                with db.connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO gameweeks (slug, game_week, start_date, end_date, cut_off_date, aasm_state, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(f_slug),
+                            int(fixture.get("gameWeek") or 0),
+                            str(fixture.get("startDate") or ""),
+                            str(fixture.get("endDate") or ""),
+                            str(fixture.get("cutOffDate") or lb.get("cutOffDate") or ""),
+                            str(fixture.get("aasmState") or "opened"),
+                            utc_now().isoformat(),
+                        ),
+                    )
 
+            rules = lb.get("rules") or {}
+            age_rule = rules.get("age") or {}
+            same_club = rules.get("sameActiveClub") or {}
+            leagues = [str(lg["slug"]) for lg in (rules.get("leagues") or []) if lg.get("slug")]
+            raw_rarities = rules.get("rarities") or [rarity.value]
+            allowed_rarities = [_parse_rarity(r, rarity) for r in raw_rarities]
+
+            competitions.append(
+                CompetitionSpec(
+                    leaderboard_id=str(lb["id"]),
+                    slug=slug,
+                    display_name=str(lb.get("displayName") or slug),
+                    allowed_rarities=allowed_rarities,
+                    max_age=int(age_rule["max"]) if age_rule.get("max") is not None else None,
+                    allowed_leagues=leagues,
+                    max_same_club=int(same_club["max"]) if same_club.get("max") is not None else None,
+                    score_cap_l15=float(rules["sumOfAverageScores"]) if rules.get("sumOfAverageScores") else None,
+                )
+            )
+        page_info = page.get("pageInfo") or {}
+        if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+            break
+        lb_cursor = str(page_info["endCursor"])
+
+    if competitions:
+        db.save_competitions(competitions)
     return {
         "owned_cards_synced": owned_count,
         "gameweeks_synced": len(seen_fixtures),
@@ -247,47 +398,60 @@ async def settle_paper_positions(
     config: AgentConfig,
     client: SorareGraphQLClient | None = None,
 ) -> dict[str, Any]:
-    """Refresh market floors for open paper positions and run PaperBroker mark-to-market settlement."""
+    """Refresh paper floors keyed by (player, rarity, in_season) and mark-to-market."""
     open_positions = db.get_open_positions("paper")
     rarity = Rarity(config.rarity)
-    floors: dict[str, float] = {}
+    floors: dict[Any, float] = {}
+    errors: list[dict[str, Any]] = []
+    rates: dict[str, Any] = {}
+    fetch_enabled = client is not None
+    if client is not None:
+        rates = await fetch_exchange_rates(client)
+        fetch_enabled = not _circuit_breaker_tripped(db)
 
     for pos in open_positions:
         slug = str(pos["player_slug"])
-        if slug in floors:
+        pos_rarity = _parse_rarity(str(pos.get("rarity") or rarity.value), rarity)
+        raw_season = pos.get("in_season")
+        if raw_season is None:
+            # Legacy unknown season rows are excluded from live/cached season floors
+            floors[slug] = float(pos["current_floor_eur"])
+            continue
+        in_season = bool(raw_season)
+        key = (slug, pos_rarity.value, in_season)
+        if key in floors:
             continue
         live_floor: float | None = None
-        if client is not None:
+        if fetch_enabled and client is not None:
             try:
-                data = await client.execute(
-                    LIVE_SINGLE_SALE_OFFERS_QUERY,
-                    {"first": 10, "playerSlug": slug, "sport": config.sport},
-                )
-                nodes = (data.get("tokens") or {}).get("liveSingleSaleOffers", {}).get("nodes") or []
-                prices: list[float] = []
-                for n in nodes:
-                    cards = (n.get("senderSide") or {}).get("anyCards") or []
-                    if len(cards) == 1 and str(cards[0].get("rarityTyped", "")).lower() == rarity.value:
-                        cents = ((n.get("receiverSide") or {}).get("amounts") or {}).get("eurCents")
-                        if cents:
-                            prices.append(float(cents) / 100.0)
-                if prices:
-                    live_floor = min(prices)
-            except Exception:
-                live_floor = None
-
-        cached_floor = db.get_latest_floor(slug, rarity)
-        floors[slug] = live_floor if live_floor is not None else (cached_floor or float(pos["current_floor_eur"]))
+                info = await fetch_player_floor(client, db, slug, pos_rarity, in_season, rates)
+                if info is not None:
+                    live_floor = float(info["price_eur"])
+            except SorareAPIError as exc:
+                errors.append({"player_slug": slug, "in_season": in_season, "error": str(exc)})
+                logger.warning("settle floor fetch error for %s (%s): %s", slug, in_season, exc)
+                if _circuit_breaker_tripped(db):
+                    fetch_enabled = False
+            except (ValueError, TypeError, KeyError) as exc:
+                errors.append({"player_slug": slug, "in_season": in_season, "error": str(exc)})
+                logger.warning("settle floor parse error for %s (%s): %s", slug, in_season, exc)
+        cached_floor = db.get_latest_floor(slug, pos_rarity, in_season)
+        floors[key] = live_floor if live_floor is not None else (cached_floor or float(pos["current_floor_eur"]))
 
     closed = broker.mark_and_settle(floors)
     summary = broker.performance_summary()
     inventory = audit_inventory(config, db, mode="paper")
+    floors_used = {
+        (f"{key[0]}|{key[1]}|{int(key[2])}" if isinstance(key, tuple) else str(key)): value
+        for key, value in floors.items()
+    }
     return {
         "open_checked": len(open_positions),
-        "floors_used": floors,
+        "floors_used": floors_used,
         "closed_events": closed,
         "performance_summary": summary,
         "inventory_alerts": inventory["alerts"],
+        "errors": errors,
     }
 
 
@@ -306,17 +470,23 @@ async def run_lineup_check(
     confirm_immediately: bool = False,
     notify_webhook: bool = False,
 ) -> dict[str, Any]:
-    """Optimize GW lineups, compute +1 upgrade targets, optionally submit, and write report."""
+    """Optimize GW lineups using stored competitions; report if none exist."""
     rarity = Rarity(config.rarity)
     owned = db.get_owned_cards(rarity)
-    comps = competitions or [
-        CompetitionSpec(
-            leaderboard_id="limited-all-star",
-            slug="limited-all-star",
-            display_name="Limited All-Star",
-            allowed_rarities=[rarity],
-        )
-    ]
+    comps = competitions if competitions is not None else db.get_competitions()
+    if not comps:
+        message = "No synced competitions stored in SQLite; run 'sorare-agent sync-squad' first."
+        return {
+            "owned_cards": len(owned),
+            "competitions": [],
+            "lineups": [],
+            "upgrades": [],
+            "submission": {"submitted": False, "fallback": True, "mode": config.mode.value},
+            "message": message,
+            "reason": message,
+            "report_path": None,
+            "webhook": None,
+        }
 
     all_signals = []
     for c in owned:
@@ -351,6 +521,7 @@ async def run_lineup_check(
 
     return {
         "owned_cards": len(owned),
+        "competitions": [c.slug for c in comps],
         "lineups": [lu.model_dump() for lu in lineups],
         "upgrades": [u.model_dump() for u in upgrades],
         "submission": submit_res,
@@ -376,14 +547,17 @@ async def approve_pending_intent(
             "reasons": [f"Confirmation phrase mismatch; expected exact string '{expected}'"],
         }
 
-    row = db.get_trade_intent(intent_id)
-    if not row:
+    claim_outcome, row = db.claim_pending_intent(intent_id, config.pending_intent_ttl_minutes)
+    if claim_outcome == "not_found":
         return {"executed": False, "status": "not_found", "reasons": [f"TradeIntent '{intent_id}' not found"]}
-    if row["status"] != "pending_approval":
+    if claim_outcome == "expired":
+        return {"executed": False, "status": "expired", "reasons": [f"TradeIntent '{intent_id}' expired"]}
+    if claim_outcome != "claimed" or row is None:
+        status = str((row or {}).get("status", "unknown"))
         return {
             "executed": False,
             "status": "invalid_state",
-            "reasons": [f"TradeIntent '{intent_id}' has status '{row['status']}', expected 'pending_approval'"],
+            "reasons": [f"TradeIntent '{intent_id}' has status '{status}', expected 'pending_approval'"],
         }
 
     intent = TradeIntent.model_validate(json.loads(row["payload_json"]))
@@ -395,3 +569,47 @@ async def approve_pending_intent(
         {"intent_id": intent_id, "card_slug": intent.card_slug, "price_eur": intent.price_eur},
     )
     return await executor.process_intent(intent, human_approved=True, actor="human:approve")
+
+
+def reconcile_unknown_order(
+    order_id: str,
+    outcome: str,
+    config: AgentConfig,
+    db: Database,
+    audit: AuditLogger,
+) -> dict[str, Any]:
+    """Resolve a previously 'unknown' order from a manual human reconciliation."""
+    order = db.get_order(order_id)
+    if order is None:
+        return {"resolved": False, "status": "not_found", "reasons": [f"Order '{order_id}' not found"]}
+    target_exit: float | None = None
+    current_floor: float | None = None
+    intent_row = db.get_trade_intent(str(order["intent_id"]))
+    if intent_row:
+        try:
+            intent = TradeIntent.model_validate(json.loads(intent_row["payload_json"]))
+            price = float(order["price_eur"])
+            target_exit = max(intent.market_median_eur, price * 1.18)
+            current_floor = intent.market_floor_eur
+        except (ValueError, TypeError, KeyError):
+            target_exit = None
+            current_floor = None
+    result = db.resolve_unknown_order(
+        order_id,
+        outcome,
+        target_exit_eur=round(target_exit, 4) if target_exit is not None else None,
+        current_floor_eur=current_floor,
+        min_submitting_age_minutes=config.stuck_order_ttl_minutes,
+    )
+    if result.get("resolved"):
+        audit.log(
+            "unknown_order_reconciled",
+            config.mode.value,
+            "human",
+            outcome,
+            {"order_id": order_id, "result": result},
+        )
+    return result
+
+
+reconcile_order = reconcile_unknown_order

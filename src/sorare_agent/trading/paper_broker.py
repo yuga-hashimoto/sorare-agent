@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -53,8 +54,8 @@ class PaperBroker:
                     """
                     INSERT INTO orders (
                         order_id, intent_id, mode, action, card_slug, player_slug, club_slug, league_slug,
-                        rarity, price_eur, fee_eur, slippage_eur, status, created_at, settled_at
-                    ) VALUES (?, ?, 'paper', ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 'unfilled', ?, ?)
+                        rarity, price_eur, fee_eur, slippage_eur, status, created_at, settled_at, in_season
+                    ) VALUES (?, ?, 'paper', ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 'unfilled', ?, ?, ?)
                     """,
                     (
                         order_id,
@@ -68,6 +69,7 @@ class PaperBroker:
                         intent.price_eur,
                         now,
                         now,
+                        None if intent.in_season is None else int(bool(intent.in_season)),
                     ),
                 )
             self.audit.log("paper_order_unfilled", "paper", "paper_broker", "unfilled", {"order_id": order_id})
@@ -88,8 +90,8 @@ class PaperBroker:
                 """
                 INSERT INTO orders (
                     order_id, intent_id, mode, action, card_slug, player_slug, club_slug, league_slug,
-                    rarity, price_eur, fee_eur, slippage_eur, status, created_at, settled_at
-                ) VALUES (?, ?, 'paper', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', ?, ?)
+                    rarity, price_eur, fee_eur, slippage_eur, status, created_at, settled_at, in_season, position_id
+                ) VALUES (?, ?, 'paper', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', ?, ?, ?, ?)
                 """,
                 (
                     order_id,
@@ -105,14 +107,17 @@ class PaperBroker:
                     slippage_eur,
                     now,
                     now,
+                    None if intent.in_season is None else int(bool(intent.in_season)),
+                    position_id,
                 ),
             )
             conn.execute(
                 """
                 INSERT INTO positions (
                     position_id, mode, card_slug, player_slug, club_slug, league_slug, rarity,
-                    entry_price_eur, entry_fee_eur, target_exit_eur, current_floor_eur, status, opened_at
-                ) VALUES (?, 'paper', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                    entry_price_eur, entry_fee_eur, target_exit_eur, current_floor_eur, status,
+                    opened_at, in_season, order_id
+                ) VALUES (?, 'paper', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
                 """,
                 (
                     position_id,
@@ -126,6 +131,8 @@ class PaperBroker:
                     exit_target,
                     intent.market_floor_eur,
                     now,
+                    None if intent.in_season is None else int(bool(intent.in_season)),
+                    order_id,
                 ),
             )
 
@@ -154,7 +161,7 @@ class PaperBroker:
 
     def mark_and_settle(
         self,
-        floor_by_player: dict[str, float],
+        floor_by_player: Mapping[Any, float],
         *,
         as_of: datetime | None = None,
         exit_bid_discount: float = 0.03,
@@ -166,7 +173,15 @@ class PaperBroker:
 
         for pos in open_positions:
             player_slug = pos["player_slug"]
-            new_floor = float(floor_by_player.get(player_slug, pos["current_floor_eur"]))
+            season_flag = pos.get("in_season") if isinstance(pos, dict) else None
+            composite_key = (player_slug, str(pos["rarity"]), bool(season_flag)) if season_flag is not None else None
+            season_key = (player_slug, bool(season_flag)) if season_flag is not None else None
+            if composite_key is not None and composite_key in floor_by_player:
+                new_floor = float(floor_by_player[composite_key])
+            elif season_key is not None and season_key in floor_by_player:
+                new_floor = float(floor_by_player[season_key])
+            else:
+                new_floor = float(floor_by_player.get(player_slug, pos["current_floor_eur"]))
             opened_at = datetime.fromisoformat(pos["opened_at"])
             held_days = (now - opened_at).total_seconds() / 86400.0
 
@@ -255,11 +270,9 @@ class PaperBroker:
         max_dd = 0.0
         for pnl in pnls:
             equity += pnl
-            if equity > peak:
-                peak = equity
+            peak = max(peak, equity)
             dd = peak - equity
-            if dd > max_dd:
-                max_dd = dd
+            max_dd = max(max_dd, dd)
 
         gross_profit = sum(wins)
         gross_loss = abs(sum(losses))

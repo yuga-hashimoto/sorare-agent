@@ -11,7 +11,10 @@ import pytest
 
 from sorare_agent.api.actioncable import ActionCableWatcher
 from sorare_agent.api.graphql_client import SorareGraphQLClient
-from sorare_agent.api.queries import LIVE_SINGLE_SALE_OFFERS_QUERY, PLAYER_TOKEN_PRICES_QUERY
+from sorare_agent.api.queries import (
+    LIVE_SINGLE_SALE_OFFERS_QUERY,
+    PLAYER_TOKEN_PRICES_QUERY,
+)
 from sorare_agent.config import AgentConfig, ExecutionMode
 from sorare_agent.execution.executor import OrderExecutor
 from sorare_agent.gameplay.optimizer import find_upgrade_targets, optimize_lineups
@@ -147,6 +150,8 @@ async def test_e2e_mocked_graphql_actioncable_paper_cycle(tmp_path: Path) -> Non
                 rarity=Rarity.LIMITED,
                 price_eur=tp["amounts"]["eurCents"] / 100.0,
                 currency=SupportedCurrency.EUR,
+                deal_type="TokenOffer",
+                in_season=True,
                 sold_at=now - timedelta(days=2),
             )
         )
@@ -205,7 +210,7 @@ async def test_e2e_mocked_graphql_actioncable_paper_cycle(tmp_path: Path) -> Non
 
     val = evaluate_listing(
         listing,
-        db.get_recent_sales("takefusa-kubo", Rarity.LIMITED),
+        db.get_recent_sales("takefusa-kubo", Rarity.LIMITED, in_season=True),
         cfg,
         db.get_active_signals("takefusa-kubo"),
     )

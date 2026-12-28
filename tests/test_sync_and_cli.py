@@ -12,7 +12,13 @@ from sorare_agent.api.graphql_client import SorareGraphQLClient
 from sorare_agent.config import AgentConfig, ExecutionMode
 from sorare_agent.context.rss_provider import RSSContextProvider
 from sorare_agent.execution.executor import OrderExecutor
-from sorare_agent.models import CatalystType, CompetitionSpec, Rarity, TradeAction, TradeIntent
+from sorare_agent.models import (
+    CatalystType,
+    CompetitionSpec,
+    Rarity,
+    TradeAction,
+    TradeIntent,
+)
 from sorare_agent.safety.audit import AuditLogger
 from sorare_agent.safety.guardrails import HardGuardrails
 from sorare_agent.services.sync import (
@@ -164,7 +170,7 @@ async def test_sync_squad_prices_settle_and_lineup_check(tmp_path: Path) -> None
                                 "nodes": [
                                     {
                                         "id": "So5Leaderboard:1",
-                                        "slug": "limited-all-star-gw500",
+                                        "slug": "football-limited-all-star-gw500",
                                         "displayName": "Limited All-Star",
                                         "cutOffDate": "2026-12-30T15:00:00Z",
                                         "so5Fixture": {
@@ -198,6 +204,25 @@ async def test_sync_squad_prices_settle_and_lineup_check(tmp_path: Path) -> None
                                 }
                                 for i in range(4)
                             ]
+                        }
+                    }
+                },
+            )
+        if "PlayerFloor" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "anyPlayer": {
+                            "slug": "takefusa-kubo",
+                            "lowestPriceAnyCard": {
+                                "slug": "kubo-floor",
+                                "inSeasonEligible": True,
+                                "liveSingleSaleOffer": {
+                                    "id": "SingleSaleOffer:live-floor",
+                                    "receiverSide": {"amounts": {"eurCents": 1850}},
+                                },
+                            },
                         }
                     }
                 },
@@ -275,7 +300,26 @@ async def test_approval_flow_executes_signed_solana_accept_offer_only_with_exact
         body = json.loads(req.content.decode("utf-8"))
         q = body["query"]
         if "ConfigQuery" in q:
-            return httpx.Response(200, json={"data": {"config": {"exchangeRate": {"id": "ExchangeRate:test-1"}}}})
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "config": {
+                            "exchangeRate": {
+                                "id": "ExchangeRate:test-1",
+                                "rates": {
+                                    "eth": {
+                                        "eur": 1456.26,
+                                        "gbp": 1218.59,
+                                        "sol": 26.3377,
+                                        "usd": 1555.38,
+                                    }
+                                },
+                            }
+                        }
+                    }
+                },
+            )
         if "PrepareAcceptOffer" in q:
             return httpx.Response(
                 200,

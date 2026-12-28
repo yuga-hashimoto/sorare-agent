@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from sorare_agent.gameplay.optimizer import find_upgrade_targets, optimize_lineups
-from sorare_agent.models import CompetitionSpec, MarketListing, OwnedCard, Position, Rarity
+from sorare_agent.models import (
+    CompetitionSpec,
+    MarketListing,
+    OwnedCard,
+    Position,
+    Rarity,
+)
 
 
 def _card(

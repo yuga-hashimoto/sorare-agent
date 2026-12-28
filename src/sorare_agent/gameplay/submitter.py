@@ -6,7 +6,10 @@ from typing import Any
 from uuid import uuid4
 
 from sorare_agent.api.graphql_client import SorareAPIError, SorareGraphQLClient
-from sorare_agent.api.queries import CONFIRM_SO5_LINEUPS_MUTATION, CREATE_OR_UPDATE_SO5_LINEUP_MUTATION
+from sorare_agent.api.queries import (
+    CONFIRM_SO5_LINEUPS_MUTATION,
+    CREATE_OR_UPDATE_SO5_LINEUP_MUTATION,
+)
 from sorare_agent.config import AgentConfig
 from sorare_agent.models import OptimizedLineup
 from sorare_agent.safety.audit import AuditLogger
