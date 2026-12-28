@@ -1,10 +1,29 @@
-# Sorare API 調査・仕様確定メモ（Phase 0 実測結果）
+# Sorare API 調査・仕様確定メモ（Phase 0 実測 + 2026-12-28 追加検証）
 
 - **調査日時（UTC）**: 2026-12-27
+- **追加実サーバー検証日（UTC）**: 2026-12-28（マーケット読み取りのみ）
 - **スキーマ取得元**: `https://api.sorare.com/graphql/schema`（HTTP 200 / `text/plain; charset=utf-8` / 989,017 bytes ≈ 966 KB）
 - **ローカル保存先**: `schema/schema.graphql`（`.gitignore` 対象）
 - **SHA-256 チェックサム**: `9adfe065259358998b5872d9504d9dd292441ea6b32c434ee1405a8bb9ae85dc`（`schema/schema.sha256` に記録・Git 管理）
 - **照合ドキュメント**: `https://github.com/sorare/api`（`README.md`, `web3/README.md`, `examples/solanaKeyPair.js`, `examples/solanaTokenTransfer.js`, `examples/solanaBankTransfer.js`, `examples/baseBankTransfer.js`）
+
+## 0. 検証済み範囲と未検証範囲（重要）
+
+**2026-12-28 に実サーバーで確認したこと**
+- `tokenPrices` に `deal { __typename ... on TokenOffer { type } }` を付けたクエリが受理され、`TokenOffer.type` として `SINGLE_SALE_OFFER`（通常の出品成約）と `SINGLE_BUY_OFFER`（売り手が買い手の指値に応じた成約、通常出品の中央値で約 0.75 倍）が観測された。
+- `tokenPrices` は `from` なしだと `first` 件程度しか返らないが、`from` を付けると指定期間全体を返す。**常に `from` を送信する**。また同一クエリに同じ root field を複数回置けないため、`tokenPrices` は (選手, シーズン区分) ごとに 1 リクエストとする。
+- `liveSingleSaleOffers(..., updatedAfter: ISO8601DateTime)` が受理される。scout は永続化した前回スキャン時刻を `updatedAfter` に渡して差分取得し、初回は直近 15 分を取得する。ページ上限で追いつけない場合は partial coverage と resume cursor（次回の oldest unread point）を SQLite に保存して継続する。
+- 価格 evidence の鮮度は最新成約日時ではなく **取得時刻**（`market_fetch_state` の sales/floor fetch time）で判定する。TTL 超過の古い evidence は EvidenceAgent が黙ってフォールバック利用しない。
+- 在籍シーズン（In-Season）Limited の直販 `TokenPrimaryOffer` の中央値は二次流通中央値の 1.2〜4.6 倍で、直販価格を出口価値には使えない。典型カードは EUR 0.7〜7 程度。
+- 同一選手でも In-Season と Classic の中央値は大きく異なるため、成約・フロアは `(player_slug, rarity, in_season)` 単位で扱う。
+- `marketFeeRateBasisPoints` は `Config` から取得できる。取得できない場合は設定値のフォールバックを使う。
+- Gameweek クエリは `canCompose { value }` を含めて受理される。`liveSingleSaleOffers` は匿名の複雑度上限 500 のためページサイズを 8 以下に抑える。
+
+**2026-12-28 時点で実サーバー未検証のこと**
+- **ライブ署名の受理**（Solana / Base の署名が実サーバーで受け入れられるか）。テストベクターとモック API でのみ検証済み。
+- **注文送信**（`prepareAcceptOffer` → `acceptOffer`、`prepareBid` → `bid`、`prepareOffer` → `createSingleSaleOffer` の実送信・約定）。
+- **ラインアップ提出**（`createOrUpdateSo5Lineup` → `confirmSo5Lineups` の実送信・受理）。
+- 自動売買の収益性・優位性。**利益は保証されない**。バックテストは保存成約をエントリー代理とする仮説検証であり、実約定を保証しない。
 
 ---
 
@@ -58,6 +77,9 @@
     - `liveAuctions(after, before, first, last, sport, updatedAfter): TokenAuctionConnection!`
     - `tokenPrices(first, from, includePrivateSales, playerSlug!, printBatch, rarity!, season, seasonEligibility, to): [TokenPrice!]!`
       - `TokenPrice` には `id`, `date`, `amounts { eurCents usdCents gbpCents wei lamport referenceCurrency }`, `card`, `deal` が含まれる。
+      - **2026-12-28 実サーバー確認**: `deal { __typename ... on TokenOffer { type } }` が受理される。`TokenOffer.type` は `SINGLE_SALE_OFFER` / `SINGLE_BUY_OFFER` 等。`SINGLE_SALE_OFFER` のみを出口価値・フロア・paper exit・backtest の根拠に使う。`SINGLE_BUY_OFFER` は maker paper 指値の約定判定にのみ使う。`TokenPrimaryOffer` は出口根拠に使わない。
+      - `from` を省略すると `first` 行程度しか返らない実測挙動があるため、同期・スキャンは常に `from` を送信する。同一 root field は 1 クエリ 1 回だけ記述する。
+      - 既存 SQLite に曖昧な `'TokenOffer'` として保存された行は除外し、再同期時に具体的な type へ更新する（重複としてスキップしない）。
     - `allCards(after, before, first, last, playerSlug, rarities, sport)`
   - `Query.football: FootballRoot!`
     - `allCards(...)`, `cards(...)`, `card(slug!)`, `cardByAssetId(assetId!)`
@@ -80,11 +102,11 @@
   - `currentUserWasUpdated: CurrentUser`（要認証）
 - **運用上の注意点（公式 README 記載）**: サーバー側が一定時間後にイベント送信を停止する既知挙動があるため（`sorare/api#236`）、ping タイムアウト監視＋定期的な自動再接続（指数バックオフ）とイベント重複排除を必須実装とする。
 
-### 2.3 2026年時点の Solana 移行後・取引 Mutation & 署名仕様（確認済）
+### 2.3 2026年時点の Solana 移行後・取引 Mutation & 署名仕様（スキーマ確認済・実送信は未検証）
 Player Cards は Solana 上で **Metaplex Bubblegum v2 compressed NFT** としてミントされ、Sorare の Transfer Proxy プログラム（`Gz9o1yxV5kVfyC53fFu7StTVeetPZWa2sohzvxJiLxMP`）経由で移転される。
 暗号資産決済は **SOL（Solana Bank: `8JbCYE7Zobe45cbbHZYKF87bbJQ54oCowuAbB9QzSUxh`）** と **ETH（Base chain Bank: `0x7473899213aa6A3d321eCC2259F567EF1Af2acb8`）**、さらに法定通貨（EUR/USD/GBP ウォレット＝Mangopay 等）に対応している。`SupportedCurrency` は `EUR | GBP | LAMPORT | USD | WEI`。
 
-#### 確認できた取引 Mutation（2段階 Prepare → Sign → Execute）
+#### スキーマ上確認できた取引 Mutation（2段階 Prepare → Sign → Execute。実サーバーでの署名受理・注文送信は未検証）
 1. **オークション入札**: `prepareBid(input: prepareBidInput!)` → 署名 → `bid(input: bidInput!)`
 2. **出品・ダイレクトオファー作成**: `prepareOffer(input: prepareOfferInput!)` → 署名 → `createSingleSaleOffer(input: createSingleSaleOfferInput!)` / `createDirectOffer(input: createDirectOfferInput!)`
 3. **出品・オファー承諾（即決購入）**: `prepareAcceptOffer(input: prepareAcceptOfferInput!)` → 署名 → `acceptOffer(input: acceptOfferInput!)`
@@ -145,6 +167,7 @@ Player Cards は Solana 上で **Metaplex Bubblegum v2 compressed NFT** とし�
 #### 制約・未確認事項とフォールバック方針
 - **確認できたこと**: `createOrUpdateSo5Lineup` と `confirmSo5Lineups` はスキーマ上に実在し、JWT 認証（OAuth 不可）で呼び出すインターフェースを持つ。
 - **確認できなかったこと（実アカウントでの疎通未検証）**:
+  - ラインアップ提出 Mutation の実サーバー送信・受理（2026-12-28 時点で未検証）。
   - `composeSessionId` や `entryItemId` / `managerTeamId` が特定のコンペティション（例: Arena や In-Season / Classic 区分）で必須になるかどうかのサーバー側バリデーション詳細。
   - 一部イベントや新形式コンペティションでフロントエンド専用チェックが入る可能性。
 - **実装方針**:

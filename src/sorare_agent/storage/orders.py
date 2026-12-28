@@ -36,6 +36,7 @@ def resolve_unknown_order(
     current_floor_eur: float | None = None,
     min_submitting_age_minutes: float = 10.0,
     now: datetime | None = None,
+    asset_id: str = "",
 ) -> dict[str, Any]:
     if outcome not in ("filled", "failed"):
         raise ValueError("outcome must be 'filled' or 'failed'")
@@ -77,6 +78,7 @@ def resolve_unknown_order(
             row["external_id"],
             target_exit_eur=target_exit_eur or round(price * 1.18, 4),
             current_floor_eur=current_floor_eur or price,
+            asset_id=asset_id,
         )
         return {
             "resolved": True,

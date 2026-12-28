@@ -258,7 +258,7 @@ async def test_sync_squad_prices_settle_and_lineup_check(tmp_path: Path) -> None
     price_res = await sync_player_prices(client, db, ["takefusa-kubo"], Rarity.LIMITED)
     assert price_res["sales_recorded"] == 4
 
-    # Open a paper position and settle it via live floor (€18.50 >= target €16.50)
+    # Open a paper position; live floor settlement updates marks but does not instant-fill target
     buy_intent = TradeIntent(
         action=TradeAction.BUY_OFFER,
         card_slug="takefusa-kubo-2026-limited-88",
@@ -271,8 +271,8 @@ async def test_sync_squad_prices_settle_and_lineup_check(tmp_path: Path) -> None
     )
     broker.submit_paper_buy(buy_intent, target_exit_eur=16.5)
     settle_res = await settle_paper_positions(db, broker, cfg, client=client)
-    assert len(settle_res["closed_events"]) == 1
-    assert settle_res["closed_events"][0]["realized_pnl_eur"] > 0
+    assert settle_res["closed_events"] == []
+    assert len(db.get_open_positions("paper")) == 1
 
     # Run lineup-check using synced squad & competition
     comps = [CompetitionSpec.model_validate(c) for c in squad_res["competitions"]]

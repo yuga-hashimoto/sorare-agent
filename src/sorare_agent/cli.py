@@ -11,11 +11,10 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from sorare_agent.agents import orchestrator
 from sorare_agent.api.actioncable import ActionCableWatcher
-from sorare_agent.api.graphql_client import SorareAPIError, SorareGraphQLClient
-from sorare_agent.api.money import amount_to_eur, reference_currency
+from sorare_agent.api.graphql_client import SorareGraphQLClient
 from sorare_agent.api.queries import (
-    LIVE_SINGLE_SALE_OFFERS_QUERY,
     SUBSCRIPTION_ANY_CARD_UPDATED,
 )
 from sorare_agent.config import AgentConfig
@@ -24,6 +23,7 @@ from sorare_agent.context.rss_provider import RSSContextProvider
 from sorare_agent.execution.executor import OrderExecutor
 from sorare_agent.gameplay.optimizer import find_upgrade_targets, optimize_lineups
 from sorare_agent.models import (
+    SECONDARY_DEAL_TYPE,
     CatalystType,
     CompetitionSpec,
     MarketListing,
@@ -33,16 +33,17 @@ from sorare_agent.models import (
     Rarity,
     SaleRecord,
     SupportedCurrency,
+    TradeAction,
+    TradeIntent,
     utc_now,
 )
 from sorare_agent.reporting.markdown import render_performance_report
 from sorare_agent.reporting.notifier import LocalMarkdownNotifier, WebhookNotifier
 from sorare_agent.safety.audit import AuditLogger
 from sorare_agent.safety.guardrails import HardGuardrails
+from sorare_agent.services.scan import run_scan_pipeline
 from sorare_agent.services.sync import (
     approve_pending_intent,
-    fetch_exchange_rates,
-    fetch_player_floor,
     reconcile_unknown_order,
     run_lineup_check,
     settle_paper_positions,
@@ -51,8 +52,10 @@ from sorare_agent.services.sync import (
     sync_player_prices,
 )
 from sorare_agent.storage.db import Database
+from sorare_agent.trading.backtest import render_backtest_markdown, run_backtest
 from sorare_agent.trading.inventory import audit_inventory
 from sorare_agent.trading.paper_broker import PaperBroker
+from sorare_agent.trading.readiness import evaluate_readiness
 from sorare_agent.trading.valuation import build_buy_intent, evaluate_listing
 
 logger = logging.getLogger(__name__)
@@ -97,82 +100,36 @@ def _collect_tracked_players(db: Database, cfg: AgentConfig, explicit_csv: str =
 
 async def _cmd_scan(cfg: AgentConfig, db: Database, executor: OrderExecutor, limit: int) -> None:
     client = SorareGraphQLClient(cfg, db=db)
-    rarity = Rarity(cfg.rarity)
-    rates = await fetch_exchange_rates(client)
-    page_size = client.offer_page_size(limit)
-    data = await client.execute(LIVE_SINGLE_SALE_OFFERS_QUERY, {"first": page_size, "sport": cfg.sport})
-    nodes = (data.get("tokens") or {}).get("liveSingleSaleOffers", {}).get("nodes") or []
-    scanned = 0
-    candidates = 0
-    errors: list[dict[str, Any]] = []
-    for node in nodes:
-        cards = (node.get("senderSide") or {}).get("anyCards") or []
-        if len(cards) != 1:
-            continue
-        card = cards[0]
-        if str(card.get("rarityTyped", "")).lower() != cfg.rarity:
-            continue
-        amounts = (node.get("receiverSide") or {}).get("amounts") or {}
-        price_eur = amount_to_eur(amounts, rates)
-        if price_eur is None:
-            errors.append({"listing_id": node.get("id"), "error": "amount not convertible to EUR"})
-            continue
-        player = card.get("anyPlayer") or {}
-        team = card.get("anyTeam") or {}
-        player_slug = str(player.get("slug") or "unknown")
-        raw_in_season = card.get("inSeasonEligible")
-        in_season = bool(raw_in_season) if raw_in_season is not None else True
-        floor = db.get_latest_floor(player_slug, rarity, in_season)
-        if floor is None:
-            try:
-                floor_info = await fetch_player_floor(client, db, player_slug, rarity, in_season, rates)
-            except SorareAPIError as exc:
-                logger.warning("Floor fetch failed for %s: %s", player_slug, exc)
-                errors.append({"player_slug": player_slug, "error": str(exc)})
-                floor_info = None
-            if floor_info is not None:
-                floor = float(floor_info["price_eur"])
-        flow_floor = floor if floor is not None else price_eur
-        currency = reference_currency(amounts) or SupportedCurrency.EUR
-        listing = MarketListing(
-            listing_id=str(node["id"]),
-            listing_type="single_sale_offer",
-            card_slug=str(card["slug"]),
-            asset_id=str(card.get("assetId") or ""),
-            player_slug=player_slug,
-            player_name=str(player.get("displayName") or player_slug),
-            club_slug=str(team.get("slug") or "unknown"),
-            rarity=rarity,
-            season_year=int(card.get("seasonYear") or 2026),
-            in_season=in_season,
-            ask_price_eur=price_eur,
-            currency=currency,
-            floor_price_eur=min(flow_floor, price_eur),
-        )
-        db.record_listing(listing)
-        scanned += 1
-        sales = db.get_recent_sales(player_slug, rarity, in_season=in_season, days=30)
-        signals = db.get_active_signals(player_slug)
-        val = evaluate_listing(listing, sales, cfg, signals)
-        if val.passed:
-            candidates += 1
-            intent = build_buy_intent(
-                listing,
-                val,
-                rationale=f"Automated scan passed EV filter (net +€{val.net_expected_profit_eur:.2f}, ROI {val.expected_roi:.1%})",
-            )
-            await executor.process_intent(intent, actor="cli:scan")
-    print(
-        json.dumps(
-            {
-                "scanned_limited": scanned,
-                "passed_ev_candidates": candidates,
-                "errors": errors,
-                "mode": cfg.mode.value,
-            },
-            indent=2,
-        )
+    res = await run_scan_pipeline(client, db, cfg, executor, limit=limit, strategy="taker")
+    print(json.dumps(res, indent=2, default=str))
+
+
+async def _cmd_run_cycle(
+    cfg: AgentConfig,
+    db: Database,
+    audit: AuditLogger,
+    guardrails: HardGuardrails,
+    broker: PaperBroker,
+    executor: OrderExecutor,
+    *,
+    limit: int,
+    dry_run: bool,
+    strategy: str,
+) -> None:
+    client = SorareGraphQLClient(cfg, db=db)
+    res = await orchestrator.run_cycle(
+        client,
+        cfg,
+        db,
+        audit,
+        guardrails,
+        broker,
+        executor,
+        limit=limit,
+        dry_run=dry_run,
+        strategy=strategy,
     )
+    print(json.dumps(res, indent=2, default=str))
 
 
 async def _cmd_watch(cfg: AgentConfig, db: Database, max_events: int | None) -> None:
@@ -216,7 +173,7 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
                 rarity=Rarity.LIMITED,
                 price_eur=price,
                 currency=SupportedCurrency.EUR,
-                deal_type="TokenOffer",
+                deal_type=SECONDARY_DEAL_TYPE,
                 in_season=True,
                 sold_at=now - timedelta(days=idx + 1),
             )
@@ -230,7 +187,7 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
                 rarity=Rarity.LIMITED,
                 price_eur=price,
                 currency=SupportedCurrency.EUR,
-                deal_type="TokenOffer",
+                deal_type=SECONDARY_DEAL_TYPE,
                 in_season=True,
                 sold_at=now - timedelta(days=idx + 2),
             )
@@ -259,7 +216,7 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
         league_slug="laliga",
         position=Position.MIDFIELDER,
         rarity=Rarity.LIMITED,
-        ask_price_eur=12.50,
+        ask_price_eur=11.50,
         floor_price_eur=15.80,
     )
     db.record_listing(listing)
@@ -274,6 +231,32 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
     if val.passed:
         intent = build_buy_intent(listing, val, "Demo swing buy: under floor + starter catalyst")
         buy_res = await executor.process_intent(intent, actor="cli:demo-dryrun")
+        if buy_res.get("executed") and buy_res.get("position_id"):
+            target_exit = float(buy_res.get("target_exit_eur") or val.median_sale_eur)
+            broker.submit_paper_listing(
+                TradeIntent(
+                    action=TradeAction.LIST_FOR_SALE,
+                    card_slug=listing.card_slug,
+                    player_slug="takefusa-kubo",
+                    price_eur=target_exit,
+                    market_median_eur=max(0.01, val.median_sale_eur),
+                    market_floor_eur=listing.floor_price_eur,
+                    position_id=str(buy_res["position_id"]),
+                    reason="Demo exit listing at trailing median",
+                )
+            )
+            db.record_sale(
+                SaleRecord(
+                    sale_id="demo-observed-exit",
+                    player_slug="takefusa-kubo",
+                    card_slug="takefusa-kubo-observed-exit",
+                    rarity=Rarity.LIMITED,
+                    price_eur=round(target_exit + 0.1, 2),
+                    deal_type=SECONDARY_DEAL_TYPE,
+                    in_season=True,
+                    sold_at=now + timedelta(days=2),
+                )
+            )
 
     closed = broker.mark_and_settle({"takefusa-kubo": 18.20}, as_of=now + timedelta(days=4))
 
@@ -320,6 +303,84 @@ async def _cmd_demo_dryrun(cfg: AgentConfig, db: Database, broker: PaperBroker, 
     )
 
 
+def _store_backtest_report(db: Database, report: dict[str, Any]) -> None:
+    strategy = str(report.get("strategy") or "unknown")
+    now = utc_now().isoformat()
+    with db.connect() as conn:
+        for queue_key, metrics in (report.get("queues") or {}).items():
+            conn.execute(
+                """
+                INSERT INTO backtest_results (
+                    strategy, queue, verdict, ci_lower_eur, mean_profit_eur, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    strategy,
+                    int(queue_key),
+                    str(report.get("verdict") or "NO EDGE"),
+                    float(metrics.get("bootstrap_ci_lower_eur", 0.0)),
+                    float(metrics.get("mean_profit_eur", 0.0)),
+                    json.dumps(report, default=str),
+                    now,
+                ),
+            )
+
+
+def _cmd_backtest(
+    cfg: AgentConfig,
+    db: Database,
+    *,
+    strategy: str,
+    json_out: str,
+    md_out: str,
+    capture_probability: float | None,
+    seed: int | None,
+    resamples: int | None,
+    output_format: str = "json",
+) -> None:
+    names = ["taker", "maker"] if strategy == "both" else [strategy]
+    reports: dict[str, dict[str, Any]] = {}
+    for name in names:
+        report = run_backtest(
+            db,
+            cfg,
+            strategy=name,
+            queues=(1, 3),
+            capture_probability=capture_probability,
+            seed=seed,
+            bootstrap_resamples=resamples,
+        )
+        reports[name] = report
+        _store_backtest_report(db, report)
+    if len(reports) == 1:
+        command_output: dict[str, Any] = dict(next(iter(reports.values())))
+        command_output["strategy"] = names[0]
+    else:
+        command_output = {
+            "strategy": "both",
+            "reports": reports,
+            "taker": reports["taker"],
+            "maker": reports["maker"],
+        }
+    markdown = render_backtest_markdown(
+        command_output if len(reports) > 1 else reports[names[0]]
+    )
+    md_path = Path(md_out) if md_out else cfg.reports_dir / f"backtest_{strategy}.md"
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text(markdown, encoding="utf-8")
+    command_output["markdown_path"] = str(md_path)
+    command_output["markdown"] = markdown
+    if json_out:
+        command_output["json_path"] = str(json_out)
+        json_path = Path(json_out)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(command_output, indent=2, default=str), encoding="utf-8")
+    if output_format == "markdown":
+        print(markdown)
+    else:
+        print(json.dumps(command_output, indent=2, default=str))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sorare-agent", description="Sorare Football AI Agent CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -328,6 +389,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_scan = sub.add_parser("scan", help="Scan live Single Sale Offers and evaluate EV")
     p_scan.add_argument("--limit", type=int, default=20)
+
+    p_cycle = sub.add_parser("run-cycle", help="Run Scout->Evidence->Valuation->Risk->Execution->Exit->Review")
+    p_cycle.add_argument("--limit", type=int, default=20)
+    p_cycle.add_argument("--dry-run", action="store_true", help="Evaluate and record decisions without submitting orders")
+    p_cycle.add_argument("--strategy", choices=["both", "taker", "maker"], default="both")
+
+    p_bt = sub.add_parser("backtest", help="Walk-forward backtest over stored secondary sales")
+    p_bt.add_argument("--strategy", choices=["taker", "maker", "both"], default="both")
+    p_bt.add_argument("--json-out", default="")
+    p_bt.add_argument("--md-out", default="")
+    p_bt.add_argument("--capture-probability", type=float, default=None)
+    p_bt.add_argument("--seed", type=int, default=None)
+    p_bt.add_argument("--resamples", type=int, default=None)
+    p_bt.add_argument("--format", choices=["json", "markdown"], default="json")
+
+    sub.add_parser("readiness", help="Print GO/NO-GO readiness gate with reasons")
 
     p_watch = sub.add_parser("watch", help="Run ActionCable real-time market watcher")
     p_watch.add_argument("--max-events", type=int, default=None)
@@ -380,6 +457,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     approve_phrase = ""
     lineup_phrase = ""
+    approval_readiness: dict[str, Any] | None = None
     if args.command == "approve":
         if not _stdin_is_tty():
             print(
@@ -393,8 +471,6 @@ def main(argv: list[str] | None = None) -> None:
                 )
             )
             return
-        expected = f"APPROVE:{args.intent_id}"
-        approve_phrase = input(f"Type '{expected}' to approve TradeIntent {args.intent_id}: ")
     elif args.command == "reconcile":
         if not _stdin_is_tty():
             print(
@@ -438,6 +514,25 @@ def main(argv: list[str] | None = None) -> None:
     need_exec = args.command in ("approve",) or (args.command == "lineup-check" and getattr(args, "submit_live", False))
     cfg, db, audit, guardrails, broker, executor = _bootstrap(with_exec_client=need_exec)
 
+    if args.command == "approve":
+        approval_readiness = evaluate_readiness(db, cfg)
+        readiness_lines = [
+            f"Readiness: {approval_readiness['status']}",
+        ]
+        for name, info in approval_readiness.get("strategies", {}).items():
+            readiness_lines.append(
+                f"- {name}: {info['status']} ({'; '.join(info.get('reasons', [])) or 'all gates passed'})"
+            )
+        if approval_readiness.get("reasons"):
+            readiness_lines.append("Reasons: " + " | ".join(approval_readiness["reasons"]))
+        readiness_text = "\n".join(readiness_lines)
+        print(readiness_text, file=sys.stderr, flush=True)
+        expected = f"APPROVE:{args.intent_id}"
+        approve_phrase = input(
+            f"{readiness_text}\nType '{expected}' to approve "
+            f"TradeIntent {args.intent_id}: "
+        )
+
     if args.command == "status":
         print(
             json.dumps(
@@ -454,6 +549,34 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.command == "scan":
         asyncio.run(_cmd_scan(cfg, db, executor, args.limit))
+    elif args.command == "run-cycle":
+        asyncio.run(
+            _cmd_run_cycle(
+                cfg,
+                db,
+                audit,
+                guardrails,
+                broker,
+                executor,
+                limit=args.limit,
+                dry_run=args.dry_run,
+                strategy=args.strategy,
+            )
+        )
+    elif args.command == "backtest":
+        _cmd_backtest(
+            cfg,
+            db,
+            strategy=args.strategy,
+            json_out=args.json_out,
+            md_out=args.md_out,
+            capture_probability=args.capture_probability,
+            seed=args.seed,
+            resamples=args.resamples,
+            output_format=args.format,
+        )
+    elif args.command == "readiness":
+        print(json.dumps(evaluate_readiness(db, cfg), indent=2, default=str))
     elif args.command == "watch":
         asyncio.run(_cmd_watch(cfg, db, args.max_events))
     elif args.command == "sync-prices":
@@ -510,6 +633,9 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.command == "approve":
         res = asyncio.run(approve_pending_intent(args.intent_id, approve_phrase, cfg, db, executor, audit))
+        if approval_readiness is not None:
+            res["readiness_status"] = approval_readiness.get("status")
+            res["readiness_reasons"] = approval_readiness.get("reasons", [])
         print(json.dumps(res, indent=2, default=str))
     elif args.command == "reconcile":
         res = reconcile_unknown_order(args.order_id, args.outcome, cfg, db, audit)

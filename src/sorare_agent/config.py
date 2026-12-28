@@ -67,13 +67,51 @@ class AgentConfig(BaseModel):
     max_per_league_eur: float = Field(default=60.0, gt=0)
     stop_loss_floor_drop_pct: float = Field(default=0.25, gt=0.0, lt=1.0)
 
-    # Trading valuation thresholds
+    # Trading valuation thresholds (defaults reflect typical EUR 0.7-7 cards)
     market_fee_bps: int = Field(default=500, ge=0)  # 5.0% default secondary fee fallback
     fx_spread_bps: int = Field(default=150, ge=0)  # 1.5% FX/crypto volatility buffer
-    min_net_profit_eur: float = Field(default=2.0, ge=0.0)
-    min_expected_roi: float = Field(default=0.12, ge=0.0)
+    min_net_profit_eur: float = Field(default=0.30, ge=0.0)
+    min_expected_roi: float = Field(default=0.15, ge=0.0)
     min_recent_sales_30d: int = Field(default=3, ge=0)
     max_estimated_days_to_sell: float = Field(default=14.0, gt=0.0)
+
+    # Evidence quality / conservative valuation parameters
+    recency_half_life_days: float = Field(default=14.0, gt=0.0)
+    floor_undercut_pct: float = Field(default=0.02, ge=0.0, lt=0.5)
+    max_sales_dispersion_ratio: float = Field(default=0.50, gt=0.0)
+    max_sale_age_days: float = Field(default=14.0, gt=0.0)
+    falling_trend_ratio: float = Field(default=0.85, gt=0.0, le=1.0)
+    base_slippage_pct: float = Field(default=0.01, ge=0.0, lt=0.5)
+    max_extra_slippage_pct: float = Field(default=0.05, ge=0.0, lt=0.5)
+
+    # Strategy parameters
+    maker_bid_ratio_to_median: float = Field(default=0.80, gt=0.0, lt=1.0)
+    maker_bid_ttl_hours: float = Field(default=72.0, gt=0.0)
+    taker_entry_ratio_to_median: float = Field(default=0.90, gt=0.0, lt=1.0)
+    discount_credit_lock_days: int = Field(default=14, ge=0)
+
+    # Exit agent rules
+    exit_repricing_interval_days: float = Field(default=7.0, gt=0.0)
+    exit_repricing_step_pct: float = Field(default=0.05, ge=0.0, lt=0.5)
+    exit_bid_discount: float = Field(default=0.03, ge=0.0, lt=0.5)
+
+    # Scan pipeline bounds (freshness TTL uses effective_max_evidence_age_hours)
+    scan_page_size: int = Field(default=20, ge=1)
+    scan_max_pages: int = Field(default=4, ge=1)
+    scan_request_budget: int = Field(default=40, ge=1)
+    scan_sales_lookback_days: float = Field(default=30.0, gt=0.0)
+
+    # Backtest and readiness gates
+    backtest_capture_probability: float = Field(default=0.25, ge=0.0, le=1.0)
+    backtest_seed: int = 42
+    backtest_bootstrap_resamples: int = Field(default=1000, ge=1)
+    backtest_min_queue3_trades: int = Field(default=30, ge=1)
+    backtest_min_distinct_players: int = Field(default=5, ge=1)
+    backtest_min_half_trades: int = Field(default=10, ge=1)
+    readiness_min_closed_trades: int = Field(default=20, ge=1)
+    readiness_min_days: float = Field(default=14.0, gt=0.0)
+    readiness_max_drawdown_eur: float = Field(default=15.0, gt=0.0)
+    scout_first_lookback_minutes: float = Field(default=15.0, gt=0.0)
 
     # Endpoints & paths
     graphql_url: str = "https://api.sorare.com/graphql"
@@ -150,4 +188,17 @@ class AgentConfig(BaseModel):
             webhook_url=os.getenv("SORARE_WEBHOOK_URL", "").strip(),
             webhook_type=os.getenv("SORARE_WEBHOOK_TYPE", "generic").strip().lower(),
             news_feed_urls=feeds,
+            min_net_profit_eur=float(os.getenv("SORARE_MIN_NET_PROFIT_EUR", "0.30")),
+            min_expected_roi=float(os.getenv("SORARE_MIN_EXPECTED_ROI", "0.15")),
+            maker_bid_ratio_to_median=float(os.getenv("SORARE_MAKER_BID_RATIO_TO_MEDIAN", "0.80")),
+            maker_bid_ttl_hours=float(os.getenv("SORARE_MAKER_BID_TTL_HOURS", "72")),
+            scan_max_pages=int(os.getenv("SORARE_SCAN_MAX_PAGES", "4")),
+            scan_request_budget=int(os.getenv("SORARE_SCAN_REQUEST_BUDGET", "40")),
+            backtest_capture_probability=float(os.getenv("SORARE_BACKTEST_CAPTURE_PROBABILITY", "0.25")),
+            backtest_seed=int(os.getenv("SORARE_BACKTEST_SEED", "42")),
+            backtest_min_queue3_trades=int(os.getenv("SORARE_BACKTEST_MIN_QUEUE3_TRADES", "30")),
+            backtest_min_distinct_players=int(os.getenv("SORARE_BACKTEST_MIN_DISTINCT_PLAYERS", "5")),
+            backtest_min_half_trades=int(os.getenv("SORARE_BACKTEST_MIN_HALF_TRADES", "10")),
+            readiness_max_drawdown_eur=float(os.getenv("SORARE_READINESS_MAX_DRAWDOWN_EUR", "15.0")),
+            scout_first_lookback_minutes=float(os.getenv("SORARE_SCOUT_FIRST_LOOKBACK_MINUTES", "15")),
         )

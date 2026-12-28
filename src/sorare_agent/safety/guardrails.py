@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from sorare_agent.config import AgentConfig, ExecutionMode
-from sorare_agent.models import GuardrailDecision, TradeAction, TradeIntent, utc_now
+from sorare_agent.models import GuardrailDecision, TradeAction, TradeIntent, is_maker_intent, utc_now
 from sorare_agent.safety.audit import AuditLogger
 from sorare_agent.storage.db import Database
 
@@ -95,6 +95,8 @@ class HardGuardrails:
     ) -> GuardrailDecision:
         mode = self.config.mode
         reasons = self._common_reasons(self.db.get_circuit_breaker())
+        if is_maker_intent(intent) and (mode != ExecutionMode.PAPER or is_live_send):
+            reasons.append(f"maker strategy is paper-only; refused in MODE={mode.value}")
 
         if is_live_send:
             if mode == ExecutionMode.PAPER:
@@ -117,6 +119,15 @@ class HardGuardrails:
             stats = self.db.get_daily_stats(mode.value)
             exposure = self.db.get_concentration_exposure(mode.value)
             reasons.extend(self._buy_limit_reasons(intent, stats, exposure))
+            if is_live_send and mode == ExecutionMode.AUTO:
+                from sorare_agent.trading.readiness import strategy_readiness_status
+
+                ready, readiness_reasons = strategy_readiness_status(self.db, self.config, intent.strategy)
+                if not ready:
+                    reasons.append(
+                        f"MODE=auto live buys require readiness GO for strategy '{intent.strategy}'"
+                        + (f": {'; '.join(readiness_reasons[:2])}" if readiness_reasons else "")
+                    )
 
         if intent.action == TradeAction.LIST_FOR_SALE:
             min_allowed_median = intent.market_median_eur * self.config.min_listing_ratio_to_median
@@ -166,6 +177,15 @@ class HardGuardrails:
         both pass hard caps. Approval and auto share the same live pool.
         """
         reasons: list[str] = []
+        if self.config.mode == ExecutionMode.AUTO and intent.action in BUY_ACTIONS:
+            from sorare_agent.trading.readiness import strategy_readiness_status
+
+            ready, readiness_reasons = strategy_readiness_status(self.db, self.config, intent.strategy)
+            if not ready:
+                reasons.append(
+                    f"MODE=auto live buys require readiness GO for strategy '{intent.strategy}'"
+                    + (f": {'; '.join(readiness_reasons[:2])}" if readiness_reasons else "")
+                )
         reserved = False
         with self.db.immediate_connect() as conn:
             cb_row = conn.execute("SELECT * FROM circuit_breaker_state WHERE id = 1").fetchone()

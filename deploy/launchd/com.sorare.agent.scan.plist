@@ -7,7 +7,7 @@
     <key>ProgramArguments</key>
     <array>
         <string>/ABSOLUTE/PATH/TO/REPO/.venv/bin/sorare-agent</string>
-        <string>scan</string>
+        <string>run-cycle</string>
         <string>--limit</string>
         <string>25</string>
     </array>

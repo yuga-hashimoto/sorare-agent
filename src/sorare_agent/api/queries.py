@@ -34,9 +34,9 @@ query ConfigQuery {
 """
 
 LIVE_SINGLE_SALE_OFFERS_QUERY = """
-query LiveSingleSaleOffers($first: Int = 8, $after: String, $playerSlug: String, $sport: Sport = FOOTBALL) {
+query LiveSingleSaleOffers($first: Int = 8, $after: String, $playerSlug: String, $updatedAfter: ISO8601DateTime, $sport: Sport = FOOTBALL) {
   tokens {
-    liveSingleSaleOffers(first: $first, after: $after, playerSlug: $playerSlug, sport: $sport) {
+    liveSingleSaleOffers(first: $first, after: $after, playerSlug: $playerSlug, updatedAfter: $updatedAfter, sport: $sport) {
       pageInfo {
         hasNextPage
         endCursor
@@ -144,6 +144,9 @@ query PlayerTokenPrices($playerSlug: String!, $rarity: Rarity!, $seasonEligibili
       }
       deal {
         __typename
+        ... on TokenOffer {
+          type
+        }
       }
     }
   }

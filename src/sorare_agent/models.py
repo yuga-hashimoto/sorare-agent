@@ -73,7 +73,9 @@ class NewsSignal(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
-SECONDARY_DEAL_TYPE = "TokenOffer"
+SECONDARY_DEAL_TYPE = "SINGLE_SALE_OFFER"
+MAKER_FILL_DEAL_TYPE = "SINGLE_BUY_OFFER"
+AMBIGUOUS_DEAL_TYPES = ("TokenOffer",)
 PRIMARY_DEAL_TYPE = "TokenPrimaryOffer"
 
 
@@ -105,6 +107,7 @@ class MarketListing(BaseModel):
     ask_price_eur: float = Field(gt=0)
     currency: SupportedCurrency = SupportedCurrency.EUR
     floor_price_eur: float = Field(gt=0)
+    floor_listing_id: str | None = None
     end_date: datetime | None = None
     observed_at: datetime = Field(default_factory=utc_now)
 
@@ -125,6 +128,7 @@ class ValuationResult(BaseModel):
     recent_sales_30d: int
     estimated_days_to_sell: float
     liquidity_score: float = Field(ge=0.0, le=1.0)
+    competing_floor_eur: float = 0.0
     passed: bool
     rejection_reasons: list[str] = Field(default_factory=list)
 
@@ -157,8 +161,33 @@ class TradeIntent(BaseModel):
     fee_eur: float = 0.0
     offer_id: str | None = None
     auction_id: str | None = None
+    strategy: Literal["taker", "maker"] = "taker"
+    position_id: str | None = None
+    bought_with_discount_credits: bool = False
+    sellable_after: datetime | None = None
     reason: str = Field(min_length=1, max_length=600)
     created_at: datetime = Field(default_factory=utc_now)
+
+
+def is_maker_intent(intent: TradeIntent) -> bool:
+    """Intrinsic maker detection: maker bids are passive bids not tied to an auction."""
+    return intent.strategy == "maker" or (
+        intent.action == TradeAction.BID_AUCTION and not intent.auction_id
+    )
+
+
+class ExitPlan(BaseModel):
+    position_id: str
+    card_slug: str
+    player_slug: str
+    action: Literal["LIST_FOR_SALE", "HOLD"]
+    should_list: bool
+    target_price_eur: float = Field(ge=0.0)
+    median_sale_eur: float = Field(ge=0.0)
+    floor_price_eur: float = Field(ge=0.0)
+    min_safe_price_eur: float = Field(ge=0.0)
+    reason: str
+    sellable_after: datetime | None = None
 
 
 class GuardrailDecision(BaseModel):

@@ -23,4 +23,4 @@ description: >-
    - Cross-check top upgrade targets through `sorare-market-scan` so gameplay purchases also have resale liquidity.
 4. **Lineup submission or Pre-Set fallback**:
    - In `MODE=paper`: never call live submit mutations; generate a copy-friendly Markdown report (`format_preset_fallback_markdown`) for manual / Pre-Set Lineups entry before the GW cutoff.
-   - In `MODE=approval` / `MODE=auto`: only submit through `LineupSubmitter` after guardrails and human approval checks pass.
+   - In `MODE=approval` / `MODE=auto`: only submit through `LineupSubmitter` after guardrails and human approval checks pass. Lineup submission mutations were **not tested against the real server as of 2026-12-28**; verify with a human-approved draft first. Profit is not guaranteed.

@@ -118,8 +118,9 @@ def test_auto_mode_requires_double_lock_phrase(tmp_path: Path) -> None:
     assert any("double-lock" in r for r in blocked.reasons)
 
     _, _, guard_open = _setup(tmp_path, mode=ExecutionMode.AUTO, confirm_auto_trading=AUTO_CONFIRM_PHRASE)
-    allowed = guard_open.evaluate_trade(_buy_intent(price=12.0), is_live_send=True)
-    assert allowed.allowed is True
+    blocked_readiness = guard_open.evaluate_trade(_buy_intent(price=12.0), is_live_send=True)
+    assert blocked_readiness.allowed is False
+    assert any("readiness" in r.lower() for r in blocked_readiness.reasons)
 
 
 def test_circuit_breaker_blocks_after_trip(tmp_path: Path) -> None:

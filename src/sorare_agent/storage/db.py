@@ -4,31 +4,27 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from sorare_agent.models import (
-    SECONDARY_DEAL_TYPE,
     CompetitionSpec,
-    MarketListing,
     NewsSignal,
     OwnedCard,
     Position,
     Rarity,
-    SaleRecord,
-    SupportedCurrency,
     TradeIntent,
     utc_now,
 )
 from sorare_agent.secrets import redact_secrets
 from sorare_agent.storage.market import (
-    fresh_market_evidence,
     get_competitions,
     save_competitions,
 )
+from sorare_agent.storage.market_repo import MarketRepositoryMixin
 from sorare_agent.storage.migrations import apply_migrations
 from sorare_agent.storage.orders import get_unresolved_orders, resolve_unknown_order
 from sorare_agent.storage.risk import (
@@ -53,7 +49,7 @@ def _parse_iso(value: str) -> datetime:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
-class Database:
+class Database(MarketRepositoryMixin):
     """Thread-safe SQLite repository with WAL mode and ordered schema migrations."""
 
     def __init__(self, db_path: Path | str) -> None:
@@ -104,182 +100,6 @@ class Database:
             )
 
     # --- Market snapshots & sales ---
-
-    def record_listing(self, listing: MarketListing) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO card_snapshots (
-                    card_slug, asset_id, player_slug, rarity, club_slug, league_slug,
-                    ask_price_eur, floor_price_eur, listing_id, listing_type, currency, observed_at, in_season
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    listing.card_slug,
-                    listing.asset_id,
-                    listing.player_slug,
-                    listing.rarity.value,
-                    listing.club_slug,
-                    listing.league_slug,
-                    listing.ask_price_eur,
-                    listing.floor_price_eur,
-                    listing.listing_id,
-                    listing.listing_type,
-                    listing.currency.value,
-                    listing.observed_at.isoformat(),
-                    _bool_to_db(listing.in_season),
-                ),
-            )
-
-    def record_floor_snapshot(
-        self,
-        *,
-        player_slug: str,
-        rarity: Rarity,
-        in_season: bool,
-        floor_price_eur: float,
-        card_slug: str = "",
-        listing_id: str | None = None,
-        currency: SupportedCurrency = SupportedCurrency.EUR,
-        observed_at: datetime | None = None,
-    ) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO card_snapshots (
-                    card_slug, asset_id, player_slug, rarity, club_slug, league_slug,
-                    ask_price_eur, floor_price_eur, listing_id, listing_type, currency, observed_at, in_season
-                ) VALUES (?, '', ?, ?, 'unknown', 'unknown', ?, ?, ?, 'single_sale_offer', ?, ?, ?)
-                """,
-                (
-                    card_slug or f"{player_slug}-{rarity.value}",
-                    player_slug,
-                    rarity.value,
-                    floor_price_eur,
-                    floor_price_eur,
-                    listing_id,
-                    currency.value,
-                    (observed_at or utc_now()).isoformat(),
-                    _bool_to_db(in_season),
-                ),
-            )
-
-    def record_sale(self, sale: SaleRecord) -> bool:
-        with self.connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO market_sales (
-                    sale_id, player_slug, card_slug, rarity, price_eur, currency, deal_type, sold_at, in_season
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sale.sale_id,
-                    sale.player_slug,
-                    sale.card_slug,
-                    sale.rarity.value,
-                    sale.price_eur,
-                    sale.currency.value,
-                    sale.deal_type,
-                    sale.sold_at.isoformat(),
-                    _bool_to_db(sale.in_season),
-                ),
-            )
-            return cur.rowcount == 1
-
-    def _sales_from_rows(self, rows: Sequence[sqlite3.Row]) -> list[SaleRecord]:
-        return [
-            SaleRecord(
-                sale_id=r["sale_id"],
-                player_slug=r["player_slug"],
-                card_slug=r["card_slug"],
-                rarity=Rarity(r["rarity"]),
-                price_eur=r["price_eur"],
-                currency=SupportedCurrency(r["currency"]),
-                deal_type=r["deal_type"],
-                in_season=_db_to_bool(r["in_season"]),
-                sold_at=_parse_iso(r["sold_at"]),
-            )
-            for r in rows
-        ]
-
-    def get_recent_sales(
-        self,
-        player_slug: str,
-        rarity: Rarity,
-        in_season: bool,
-        days: float = 30,
-        *,
-        deal_types: Sequence[str] = (SECONDARY_DEAL_TYPE,),
-        conn: sqlite3.Connection | None = None,
-    ) -> list[SaleRecord]:
-        if in_season is None:
-            raise ValueError("in_season season class is required")
-        if not deal_types:
-            return []
-        cutoff = (utc_now() - timedelta(days=days)).isoformat()
-        placeholders = ",".join("?" for _ in deal_types)
-        sql = f"""
-            SELECT * FROM market_sales
-            WHERE player_slug = ? AND rarity = ? AND in_season = ? AND deal_type IN ({placeholders})
-              AND sold_at >= ?
-            ORDER BY sold_at DESC
-        """
-        params: list[Any] = [player_slug, rarity.value, int(in_season), *deal_types, cutoff]
-        if conn is not None:
-            rows = conn.execute(sql, params).fetchall()
-        else:
-            with self.connect() as own_conn:
-                rows = own_conn.execute(sql, params).fetchall()
-        return self._sales_from_rows(rows)
-
-    def get_latest_floor(self, player_slug: str, rarity: Rarity, in_season: bool) -> float | None:
-        if in_season is None:
-            raise ValueError("in_season season class is required")
-        with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT floor_price_eur FROM card_snapshots
-                WHERE player_slug = ? AND rarity = ? AND in_season = ?
-                ORDER BY observed_at DESC LIMIT 1
-                """,
-                (player_slug, rarity.value, int(in_season)),
-            ).fetchone()
-        return float(row["floor_price_eur"]) if row else None
-
-    def get_latest_floor_observation(
-        self, player_slug: str, rarity: Rarity, in_season: bool
-    ) -> dict[str, Any] | None:
-        with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT floor_price_eur, observed_at FROM card_snapshots
-                WHERE player_slug = ? AND rarity = ? AND in_season = ?
-                ORDER BY observed_at DESC LIMIT 1
-                """,
-                (player_slug, rarity.value, int(in_season)),
-            ).fetchone()
-        return dict(row) if row else None
-
-    def get_market_evidence(
-        self,
-        player_slug: str,
-        rarity: Rarity,
-        in_season: bool,
-        *,
-        max_age_hours: float,
-        days: float = 30,
-        now: datetime | None = None,
-    ) -> dict[str, Any]:
-        """Return fresh secondary sales and floor snapshot for season class, or empty fields."""
-        return fresh_market_evidence(
-            self,
-            player_slug,
-            rarity,
-            in_season,
-            max_age_hours=max_age_hours,
-            days=days,
-            now=now,
-        )
 
     # --- Competitions ---
 
@@ -575,6 +395,8 @@ class Database:
         *,
         target_exit_eur: float,
         current_floor_eur: float,
+        sellable_after: str | None = None,
+        asset_id: str = "",
     ) -> str:
         """Mark a buy order filled and create its open position (idempotent)."""
         with self.connect() as conn:
@@ -598,14 +420,15 @@ class Database:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO positions (
-                        position_id, mode, card_slug, player_slug, club_slug, league_slug, rarity,
+                        position_id, mode, asset_id, card_slug, player_slug, club_slug, league_slug, rarity,
                         entry_price_eur, entry_fee_eur, target_exit_eur, current_floor_eur, status,
-                        opened_at, in_season, order_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                        opened_at, in_season, order_id, sellable_after
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
                     """,
                     (
                         position_id,
                         row["mode"],
+                        asset_id,
                         row["card_slug"],
                         row["player_slug"],
                         row["club_slug"],
@@ -618,6 +441,7 @@ class Database:
                         now,
                         row["in_season"],
                         order_id,
+                        sellable_after,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -635,6 +459,7 @@ class Database:
         current_floor_eur: float | None = None,
         min_submitting_age_minutes: float = 10.0,
         now: datetime | None = None,
+        asset_id: str = "",
     ) -> dict[str, Any]:
         """Resolve an 'unknown' order or a stale crashed 'submitting' order."""
         return resolve_unknown_order(
@@ -645,6 +470,7 @@ class Database:
             current_floor_eur=current_floor_eur,
             min_submitting_age_minutes=min_submitting_age_minutes,
             now=now,
+            asset_id=asset_id,
         )
 
     def get_daily_stats(

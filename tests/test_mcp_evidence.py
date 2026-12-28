@@ -11,6 +11,7 @@ import pytest
 from sorare_agent import config as config_module
 from sorare_agent.mcp_servers import exec_server
 from sorare_agent.models import (
+    SECONDARY_DEAL_TYPE,
     MarketListing,
     Rarity,
     SaleRecord,
@@ -50,7 +51,7 @@ def _runtime(tmp_path: Path, *, age_days: float = 0.0):
                 rarity=Rarity.LIMITED,
                 price_eur=price,
                 currency=SupportedCurrency.EUR,
-                deal_type="TokenOffer",
+                deal_type=SECONDARY_DEAL_TYPE,
                 in_season=True,
                 sold_at=when,
             )
@@ -69,6 +70,7 @@ def _runtime(tmp_path: Path, *, age_days: float = 0.0):
             floor_price_eur=13.0,
         )
     )
+    db.record_market_fetch("kubo", Rarity.LIMITED, True, fetched_at=when)
     # Backdate snapshot for stale test
     if age_days:
         with db.connect() as conn:

@@ -23,5 +23,12 @@ Never guess Sorare GraphQL field names, enums, or mutations. Always sync and ver
 3. **If changed**:
    - Move `schema/schema.graphql.new` to `schema/schema.graphql` and update `schema/schema.sha256`.
    - Inspect diffs affecting used operations in `src/sorare_agent/api/queries.py` (`Config`, `TokenRoot`, `FootballRoot`, `So5Root`, `Subscription`, `prepareBid`, `bid`, `prepareOffer`, `createSingleSaleOffer`, `prepareAcceptOffer`, `acceptOffer`, `createOrUpdateSo5Lineup`, `confirmSo5Lineups`, `SolanaTokenTransferAuthorizationRequest`, `SolanaBankTransferAuthorizationRequest`, `EthereumBankTransferAuthorizationRequest`).
+   - Preserve the 2026-12-28 verified query shapes:
+     - `tokenPrices` always sends `from` (without it the server returned at most `first` rows rather than the window).
+     - The same root field may appear only once per query, so fetch one `(player, season class)` per request.
+     - `liveSingleSaleOffers(..., updatedAfter: ISO8601DateTime)` is accepted; keep scout incremental paging/resume cursor semantics when editing that query.
+     - `deal { __typename ... on TokenOffer { type } }` is accepted; store the specific `TokenOffer.type` (`SINGLE_SALE_OFFER` / `SINGLE_BUY_OFFER`). Only `SINGLE_SALE_OFFER` is exit-value evidence.
+     - Never invent fields; report anything missing instead of guessing.
    - Update `docs/sorare_api_notes.md` with the new SHA-256, date, and verified changes.
    - Run `.venv/bin/pytest` to verify all unit and dry-run tests pass.
+   - Remember: schema-level checks do not verify live signing, order submission, or lineup submission; those were still untested against the real server as of 2026-12-28. Never claim profit is guaranteed.

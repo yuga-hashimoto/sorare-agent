@@ -114,7 +114,7 @@ def evaluate_market_candidate(
     )
     sales = db.get_recent_sales(player_slug, r, in_season=in_season, days=30)
     signals = db.get_active_signals(player_slug)
-    result = evaluate_listing(listing, sales, cfg, signals)
+    result = evaluate_listing(listing, sales, cfg, signals, market_fee_bps=db.get_market_fee_bps())
     return _safe_json(result.model_dump())
 
 

@@ -1,10 +1,11 @@
 # Sorare Agent scheduled jobs (adjust /ABSOLUTE/PATH/TO/REPO)
 # Always verify SORARE_MODE=paper in .env during initial validation!
+# Profit is not guaranteed; MODE=auto live buys stay blocked until readiness is GO.
 
-# Market scan every 30 minutes
-*/30 * * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent scan --limit 25 >> logs/cron_scan.log 2>&1
+# Evidence-driven agent cycle (paper: both taker and paper-only maker by default)
+*/30 * * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent run-cycle --strategy both --limit 25 >> logs/cron_cycle.log 2>&1
 
-# Sync recent tokenPrices & settle open paper positions every 2 hours
+# Sync recent tokenPrices (always sends from) & settle floors, observed-sale exits, maker bids every 2 hours
 15 */2 * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent sync-prices && .venv/bin/sorare-agent paper-settle >> logs/cron_settle.log 2>&1
 
 # Sync football RSS/Atom news signals every 3 hours
@@ -12,6 +13,9 @@
 
 # Sync owned squad + Gameweek rules & run pre-deadline lineup check twice daily (07:30 and 17:30)
 30 7,17 * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent sync-squad && .venv/bin/sorare-agent lineup-check --webhook >> logs/cron_lineup.log 2>&1
+
+# Weekly walk-forward backtest (queue 1 and 3, JSON + Markdown) and GO/NO-GO readiness gate (Monday 08:30)
+30 8 * * 1 cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent backtest --strategy both && .venv/bin/sorare-agent readiness >> logs/cron_review.log 2>&1
 
 # Daily paper/trading & inventory report at 08:00 local time
 0 8 * * * cd /ABSOLUTE/PATH/TO/REPO && .venv/bin/sorare-agent report daily >> logs/cron_report.log 2>&1

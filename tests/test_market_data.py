@@ -17,6 +17,7 @@ from sorare_agent.api.queries import (
 )
 from sorare_agent.config import AgentConfig, ExecutionMode
 from sorare_agent.models import (
+    SECONDARY_DEAL_TYPE,
     Rarity,
     SaleRecord,
     SupportedCurrency,
@@ -68,14 +69,16 @@ def _sale(sale_id: str, *, deal_type: str = "TokenOffer", in_season: bool | None
 
 def test_secondary_sales_only_and_season_class_filter(tmp_path: Path) -> None:
     _, db, *_ = _setup(tmp_path)
-    db.record_sale(_sale("secondary-in", deal_type="TokenOffer", in_season=True))
+    db.record_sale(_sale("secondary-in", deal_type="SINGLE_SALE_OFFER", in_season=True))
+    db.record_sale(_sale("buy-in", deal_type="SINGLE_BUY_OFFER", in_season=True))
+    db.record_sale(_sale("ambiguous-in", deal_type="TokenOffer", in_season=True))
     db.record_sale(_sale("primary-in", deal_type="TokenPrimaryOffer", in_season=True))
     db.record_sale(_sale("unknown-in", deal_type="SomeOtherDeal", in_season=True))
-    db.record_sale(_sale("secondary-classic", deal_type="TokenOffer", in_season=False))
+    db.record_sale(_sale("secondary-classic", deal_type="SINGLE_SALE_OFFER", in_season=False))
 
     in_season = db.get_recent_sales("p1", Rarity.LIMITED, in_season=True)
     assert [s.sale_id for s in in_season] == ["secondary-in"]
-    assert in_season[0].deal_type == "TokenOffer"
+    assert in_season[0].deal_type == SECONDARY_DEAL_TYPE
     assert in_season[0].in_season is True
 
     classic = db.get_recent_sales("p1", Rarity.LIMITED, in_season=False)
@@ -83,7 +86,7 @@ def test_secondary_sales_only_and_season_class_filter(tmp_path: Path) -> None:
 
     # Explicitly asking for primary/all still returns raw deal types
     all_sales = db.get_recent_sales(
-        "p1", Rarity.LIMITED, in_season=True, deal_types=("TokenOffer", "TokenPrimaryOffer")
+        "p1", Rarity.LIMITED, in_season=True, deal_types=("SINGLE_SALE_OFFER", "TokenPrimaryOffer")
     )
     assert {s.sale_id for s in all_sales} == {"secondary-in", "primary-in"}
 
@@ -178,6 +181,7 @@ def test_query_shapes_match_verified_server_shapes() -> None:
     assert "seasonEligibility" in tp
     assert "inSeasonEligible" in tp
     assert "deal" in tp and "__typename" in tp
+    assert "... on TokenOffer" in tp and "type" in tp
     assert "gbpCents" in tp
     assert "referenceCurrency" in tp
     assert "amounts" in tp
@@ -230,7 +234,7 @@ async def test_sync_prices_converts_reference_currency_and_records_season_and_de
                             "referenceCurrency": "USD",
                         },
                         "card": {"slug": "kubo-card", "inSeasonEligible": v["seasonEligibility"] == "IN_SEASON"},
-                        "deal": {"__typename": "TokenOffer"},
+                        "deal": {"__typename": "TokenOffer", "type": "SINGLE_SALE_OFFER"},
                     },
                     {
                         "id": f"tp-{v['seasonEligibility']}-primary",
@@ -261,7 +265,7 @@ async def test_sync_prices_converts_reference_currency_and_records_season_and_de
     classic_sales = db.get_recent_sales("kubo", Rarity.LIMITED, in_season=False)
     assert len(in_sales) == 1 and in_sales[0].sale_id == "tp-IN_SEASON-secondary"
     assert in_sales[0].price_eur == pytest.approx((1555380 / 100.0) / RATES["eth"]["usd"] * RATES["eth"]["eur"])
-    assert in_sales[0].deal_type == "TokenOffer"
+    assert in_sales[0].deal_type == "SINGLE_SALE_OFFER"
     assert in_sales[0].in_season is True
     assert classic_sales[0].in_season is False
 

@@ -345,7 +345,8 @@ def test_paper_daily_caps_count_after_same_day_close(tmp_path: Path) -> None:
     before = db.get_daily_stats("paper")
     assert before["trade_count"] == 1
     assert before["spend_eur"] == pytest.approx(order_price)
-    broker.mark_and_settle({intent.player_slug: 100.0}, as_of=utc_now())
+    # Force a conservative stop-loss exit (no instant take-profit at floor)
+    broker.mark_and_settle({intent.player_slug: 5.0}, as_of=utc_now())
     after = db.get_daily_stats("paper")
     assert after["trade_count"] == 1
     assert after["spend_eur"] == pytest.approx(order_price)

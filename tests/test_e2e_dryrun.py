@@ -20,6 +20,7 @@ from sorare_agent.execution.executor import OrderExecutor
 from sorare_agent.gameplay.optimizer import find_upgrade_targets, optimize_lineups
 from sorare_agent.gameplay.submitter import LineupSubmitter
 from sorare_agent.models import (
+    SECONDARY_DEAL_TYPE,
     CatalystType,
     CompetitionSpec,
     MarketListing,
@@ -29,6 +30,8 @@ from sorare_agent.models import (
     Rarity,
     SaleRecord,
     SupportedCurrency,
+    TradeAction,
+    TradeIntent,
     utc_now,
 )
 from sorare_agent.reporting.markdown import render_performance_report
@@ -150,7 +153,7 @@ async def test_e2e_mocked_graphql_actioncable_paper_cycle(tmp_path: Path) -> Non
                 rarity=Rarity.LIMITED,
                 price_eur=tp["amounts"]["eurCents"] / 100.0,
                 currency=SupportedCurrency.EUR,
-                deal_type="TokenOffer",
+                deal_type=SECONDARY_DEAL_TYPE,
                 in_season=True,
                 sold_at=now - timedelta(days=2),
             )
@@ -204,7 +207,7 @@ async def test_e2e_mocked_graphql_actioncable_paper_cycle(tmp_path: Path) -> Non
         position=Position.MIDFIELDER,
         rarity=Rarity.LIMITED,
         ask_price_eur=offer_node["receiverSide"]["amounts"]["eurCents"] / 100.0,
-        floor_price_eur=16.20,
+        floor_price_eur=16.50,
     )
     db.record_listing(listing)
 
@@ -222,7 +225,31 @@ async def test_e2e_mocked_graphql_actioncable_paper_cycle(tmp_path: Path) -> Non
     assert exec_res["executed"] is True
     assert exec_res["status"] == "filled"
 
-    # 5. Simulate floor appreciation -> realistic settlement & positive realized P&L
+    # 5. List for sale, then fill only on a later observed secondary sale at/above list price
+    listing_res = broker.submit_paper_listing(
+        TradeIntent(
+            action=TradeAction.LIST_FOR_SALE,
+            card_slug=listing.card_slug,
+            player_slug="takefusa-kubo",
+            price_eur=16.5,
+            market_median_eur=16.5,
+            market_floor_eur=16.2,
+            position_id=exec_res["position_id"],
+            reason="E2E observed sale exit",
+        )
+    )
+    assert listing_res["executed"] is True
+    observed = SaleRecord(
+        sale_id="e2e-observed-exit",
+        player_slug="takefusa-kubo",
+        card_slug="other-kubo-card",
+        rarity=Rarity.LIMITED,
+        price_eur=16.6,
+        deal_type=SECONDARY_DEAL_TYPE,
+        in_season=True,
+        sold_at=now + timedelta(days=2),
+    )
+    db.record_sale(observed)
     closed = broker.mark_and_settle({"takefusa-kubo": 18.50}, as_of=now + timedelta(days=5))
     assert len(closed) == 1
     assert closed[0]["realized_pnl_eur"] > 0

@@ -92,6 +92,37 @@ async def fetch_exchange_rates(client: SorareGraphQLClient) -> dict[str, Any]:
     return extract_exchange_rates(data)
 
 
+def parse_deal_type(deal: dict[str, Any] | None) -> str:
+    """Extract the specific TokenOffer.type when present; keep legacy/ambiguous raw typename otherwise."""
+    if not isinstance(deal, dict):
+        return ""
+    typename = str(deal.get("__typename") or "")
+    if typename == "TokenOffer":
+        offer_type = str(deal.get("type") or "").strip()
+        return offer_type or "TokenOffer"
+    return typename
+
+
+async def fetch_market_parameters(
+    client: SorareGraphQLClient,
+) -> tuple[dict[str, Any], int | None]:
+    """Fetch exchange rates and live marketFeeRateBasisPoints, falling back gracefully."""
+    try:
+        data = await client.execute(CONFIG_QUERY)
+    except SorareAPIError as exc:
+        logger.warning("Could not fetch market config: %s", exc)
+        return {}, None
+    rates = extract_exchange_rates(data)
+    raw_fee = (data.get("config") or {}).get("marketFeeRateBasisPoints") if isinstance(data, dict) else None
+    fee_bps: int | None = None
+    if raw_fee is not None and not isinstance(raw_fee, bool):
+        try:
+            fee_bps = int(raw_fee)
+        except (TypeError, ValueError):
+            fee_bps = None
+    return rates, fee_bps
+
+
 async def fetch_player_floor(
     client: SorareGraphQLClient,
     db: Database,
@@ -109,6 +140,10 @@ async def fetch_player_floor(
         PLAYER_FLOOR_QUERY,
         {"playerSlug": player_slug, "rarity": rarity.value, "inSeason": bool(in_season)},
     )
+    if record:
+        db.record_market_fetch(
+            player_slug, rarity, in_season, fetched_at=utc_now(), sales=False, floor=True
+        )
     any_player = data.get("anyPlayer") or {}
     card = any_player.get("lowestPriceAnyCard") or {}
     offer = card.get("liveSingleSaleOffer") or {}
@@ -151,7 +186,9 @@ async def sync_player_prices(
     synced = 0
     errors = 0
     error_details: list[dict[str, Any]] = []
-    rates = await fetch_exchange_rates(client)
+    rates, live_fee_bps = await fetch_market_parameters(client)
+    if live_fee_bps is not None:
+        db.set_market_fee_bps(live_fee_bps)
     from_iso = (utc_now() - timedelta(days=90)).isoformat()
     unique_slugs = list(dict.fromkeys(s for s in player_slugs if s and s != "unknown"))
 
@@ -190,6 +227,14 @@ async def sync_player_prices(
                 record_error({"player_slug": slug, "season": season_eligibility, "error": str(exc)})
                 continue
 
+            db.record_market_fetch(
+                slug,
+                rarity,
+                season_eligibility == "IN_SEASON",
+                fetched_at=utc_now(),
+                sales=True,
+                floor=False,
+            )
             prices = (data.get("tokens") or {}).get("tokenPrices") or []
             for tp in prices:
                 try:
@@ -206,7 +251,7 @@ async def sync_player_prices(
                         continue
                     card = tp.get("card") or {}
                     deal = tp.get("deal") or {}
-                    deal_type = str(deal.get("__typename") or "")
+                    deal_type = parse_deal_type(deal)
                     raw_in_season = card.get("inSeasonEligible")
                     in_season = (
                         bool(raw_in_season)
@@ -584,6 +629,7 @@ def reconcile_unknown_order(
         return {"resolved": False, "status": "not_found", "reasons": [f"Order '{order_id}' not found"]}
     target_exit: float | None = None
     current_floor: float | None = None
+    asset_id = ""
     intent_row = db.get_trade_intent(str(order["intent_id"]))
     if intent_row:
         try:
@@ -591,6 +637,7 @@ def reconcile_unknown_order(
             price = float(order["price_eur"])
             target_exit = max(intent.market_median_eur, price * 1.18)
             current_floor = intent.market_floor_eur
+            asset_id = intent.asset_id
         except (ValueError, TypeError, KeyError):
             target_exit = None
             current_floor = None
@@ -600,6 +647,7 @@ def reconcile_unknown_order(
         target_exit_eur=round(target_exit, 4) if target_exit is not None else None,
         current_floor_eur=current_floor,
         min_submitting_age_minutes=config.stuck_order_ttl_minutes,
+        asset_id=asset_id,
     )
     if result.get("resolved"):
         audit.log(

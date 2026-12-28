@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets as py_secrets
+from datetime import timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -21,7 +22,7 @@ from sorare_agent.execution.signer import (
     UnsupportedAuthorizationError,
     build_authorization_approvals,
 )
-from sorare_agent.models import TradeAction, TradeIntent, utc_now
+from sorare_agent.models import TradeAction, TradeIntent, is_maker_intent, utc_now
 from sorare_agent.safety.audit import AuditLogger
 from sorare_agent.safety.guardrails import BUY_ACTIONS, HardGuardrails
 from sorare_agent.secrets import EnvSecretProvider, SecretProvider
@@ -59,9 +60,26 @@ class OrderExecutor:
     ) -> dict[str, Any]:
         mode = self.config.mode
 
+        # Maker strategy is PAPER-ONLY: it has no live mutation and is refused in approval/auto.
+        if is_maker_intent(intent) and mode != ExecutionMode.PAPER:
+            reason = f"maker strategy is paper-only; refused in MODE={mode.value}"
+            self.db.save_trade_intent(intent, status="blocked", mode=mode.value)
+            self.audit.log(
+                "maker_refused_non_paper",
+                mode.value,
+                actor,
+                "blocked",
+                {"intent_id": intent.intent_id, "reasons": [reason]},
+            )
+            return {"executed": False, "status": "blocked", "reasons": [reason]}
+
         # MODE=paper: NEVER touches live signing or GraphQL mutations
         if mode == ExecutionMode.PAPER:
+            if intent.action == TradeAction.LIST_FOR_SALE:
+                return self.paper_broker.submit_paper_listing(intent)
             if intent.action in BUY_ACTIONS:
+                if is_maker_intent(intent):
+                    return self.paper_broker.place_maker_bid(intent)
                 return self.paper_broker.submit_paper_buy(intent)
             decision = self.guardrails.evaluate_trade(intent, is_live_send=False, actor=actor)
             status = "executed_paper" if decision.allowed else "blocked"
@@ -345,11 +363,20 @@ class OrderExecutor:
         position_id: str | None = None
         if intent.action == TradeAction.BUY_OFFER:
             target_exit = round(max(intent.market_median_eur, intent.price_eur * 1.18), 4)
+            sellable_after = None
+            if intent.sellable_after is not None:
+                sellable_after = intent.sellable_after.isoformat()
+            elif intent.bought_with_discount_credits:
+                sellable_after = (
+                    utc_now() + timedelta(days=self.config.discount_credit_lock_days)
+                ).isoformat()
             position_id = self.db.finalize_buy_order(
                 order_id,
                 external_id,
                 target_exit_eur=target_exit,
                 current_floor_eur=intent.market_floor_eur,
+                sellable_after=sellable_after,
+                asset_id=intent.asset_id,
             )
             order_status = "filled"
         elif intent.action == TradeAction.BID_AUCTION:

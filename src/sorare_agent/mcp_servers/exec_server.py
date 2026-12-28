@@ -7,7 +7,7 @@ and NEVER exposes raw private keys or tokens.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 try:
     from mcp.server.mcpserver import MCPServer as _BaseMCP
@@ -99,6 +99,7 @@ async def submit_trade_intent(
     expected_profit_eur: float = 0.0,
     expected_roi: float = 0.0,
     fee_eur: float = 0.0,
+    strategy: str = "taker",
 ) -> str:
     """Submit a TradeIntent using fresh DB market evidence (caller price fields are ignored)."""
     # Support both old (median, floor, reason) and new (reason, ...) positional call styles
@@ -106,6 +107,10 @@ async def submit_trade_intent(
         reason = market_median_eur
         market_median_eur = 0.0
     _ = (market_median_eur, market_floor_eur, expected_profit_eur, expected_roi, fee_eur)
+    strategy_norm = strategy.strip().lower()
+    if strategy_norm not in ("taker", "maker"):
+        return _safe_json({"executed": False, "status": "rejected", "reasons": ["Invalid strategy"]})
+    strategy_lit: Literal["taker", "maker"] = "maker" if strategy_norm == "maker" else "taker"
     reason = reason or "MCP trade intent"
     cfg, db, _, executor = _build_runtime(with_exec_client=True)
     rarity_obj = Rarity(rarity.lower())
@@ -146,9 +151,16 @@ async def submit_trade_intent(
         currency=SupportedCurrency.EUR,
         floor_price_eur=float(evidence["floor"]),
     )
-    valuation = evaluate_listing(listing, evidence["sales"], cfg, db.get_active_signals(player_slug))
+    valuation = evaluate_listing(
+        listing,
+        evidence["sales"],
+        cfg,
+        db.get_active_signals(player_slug),
+        market_fee_bps=db.get_market_fee_bps(),
+    )
     intent = TradeIntent(
         action=action_obj,
+        strategy=strategy_lit,
         card_slug=card_slug,
         asset_id=asset_id,
         player_slug=player_slug,
