@@ -33,3 +33,10 @@ jobs:
 
       - name: Pytest with coverage gate
         run: pytest -q --cov=sorare_agent --cov-fail-under=80
+
+      # The editable install above hides missing package data, so also run a real install.
+      - name: Smoke test a non-editable install
+        run: |
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install .
+          cd /tmp && /tmp/wheel-venv/bin/sorare-agent status
