@@ -19,7 +19,7 @@ Trade only where secondary-market evidence supports it. Profit is not guaranteed
 
 2. **Collect evidence with bounded requests**:
    - Run `.venv/bin/sorare-agent scan --limit 25` or `.venv/bin/sorare-agent run-cycle --limit 25 --dry-run`. In paper mode `run-cycle` defaults to both strategies (`--strategy both|taker|maker`) and first refreshes/settles active paper positions/listings/maker bids.
-   - The scan pages incrementally via `updatedAfter` (first run looks back 15 minutes; persisted last scan time; partial coverage resumes from the saved oldest unread cursor), groups by `(player, season class)`, reuses fresh DB evidence within the fetch-time TTL, and respects the request budget (active paper keys have priority).
+   - The scan reads newest-first via `last` and walks older pages with `before` (never `first`/`after`), sending `updatedAfter = max(persisted last_scan_at, now - scout_first_lookback_minutes)` (missing/unparseable `last_scan_at` means the lookback). When `limit` or `scan_max_pages` stops the scan it keeps the newest listings, sets `coverage_partial=True` only when older offers in the window were left unread, saves `last_scan_at` as the current run time on every successful run (partial or not), ignores/clears any stale `resume_cursor`/`resume_updated_after`, and never carries a backlog to the next cycle. It groups by `(player, season class)`, reuses fresh DB evidence within the fetch-time TTL, and respects the request budget (active paper keys have priority); duplicate listing ids across pages are counted and returned once.
    - `tokenPrices` always sends `from`; one request per `(player, season class)` because a root field may appear only once per query.
 
 3. **Use only real secondary evidence**:

@@ -34,11 +34,13 @@ query ConfigQuery {
 """
 
 LIVE_SINGLE_SALE_OFFERS_QUERY = """
-query LiveSingleSaleOffers($first: Int = 8, $after: String, $playerSlug: String, $updatedAfter: ISO8601DateTime, $sport: Sport = FOOTBALL) {
+query LiveSingleSaleOffers($first: Int, $last: Int, $after: String, $before: String, $playerSlug: String, $updatedAfter: ISO8601DateTime, $sport: Sport = FOOTBALL) {
   tokens {
-    liveSingleSaleOffers(first: $first, after: $after, playerSlug: $playerSlug, updatedAfter: $updatedAfter, sport: $sport) {
+    liveSingleSaleOffers(first: $first, last: $last, after: $after, before: $before, playerSlug: $playerSlug, updatedAfter: $updatedAfter, sport: $sport) {
       pageInfo {
         hasNextPage
+        hasPreviousPage
+        startCursor
         endCursor
       }
       nodes {

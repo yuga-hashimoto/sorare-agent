@@ -172,6 +172,9 @@ class SorareGraphQLClient:
             first = effective_variables.get("first")
             if isinstance(first, int) and first > 8:
                 effective_variables["first"] = 8
+            last = effective_variables.get("last")
+            if isinstance(last, int) and last > 8:
+                effective_variables["last"] = 8
         raw_payload = self.validate_request(query, effective_variables)
         headers = self._build_headers()
         mutation = bool(re.search(r"(^|\s)mutation\s", query, re.IGNORECASE))

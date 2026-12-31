@@ -2,6 +2,7 @@
 
 - **調査日時（UTC）**: 2026-12-27
 - **追加実サーバー検証日（UTC）**: 2026-12-28（マーケット読み取りのみ）
+- **追加実サーバー検証日（UTC）**: 2027-01-01（`liveSingleSaleOffers` の逆方向ページング、read-only）
 - **スキーマ取得元**: `https://api.sorare.com/graphql/schema`（HTTP 200 / `text/plain; charset=utf-8` / 989,017 bytes ≈ 966 KB）
 - **ローカル保存先**: `schema/schema.graphql`（`.gitignore` 対象）
 - **SHA-256 チェックサム**: `9adfe065259358998b5872d9504d9dd292441ea6b32c434ee1405a8bb9ae85dc`（`schema/schema.sha256` に記録・Git 管理）
@@ -12,12 +13,13 @@
 **2026-12-28 に実サーバーで確認したこと**
 - `tokenPrices` に `deal { __typename ... on TokenOffer { type } }` を付けたクエリが受理され、`TokenOffer.type` として `SINGLE_SALE_OFFER`（通常の出品成約）と `SINGLE_BUY_OFFER`（売り手が買い手の指値に応じた成約、通常出品の中央値で約 0.75 倍）が観測された。
 - `tokenPrices` は `from` なしだと `first` 件程度しか返らないが、`from` を付けると指定期間全体を返す。**常に `from` を送信する**。また同一クエリに同じ root field を複数回置けないため、`tokenPrices` は (選手, シーズン区分) ごとに 1 リクエストとする。
-- `liveSingleSaleOffers(..., updatedAfter: ISO8601DateTime)` が受理される。scout は永続化した前回スキャン時刻を `updatedAfter` に渡して差分取得し、初回は直近 15 分を取得する。ページ上限で追いつけない場合は partial coverage と resume cursor（次回の oldest unread point）を SQLite に保存して継続する。
+- **2027-01-01 実サーバー確認（read-only）**: `tokens.liveSingleSaleOffers` は昇順（`first` が最古）で返る。`last: N` は最新 N 件を返し、`pageInfo { hasPreviousPage startCursor }` と `before: startCursor` で古い方向へ重複なく連続ページングでき、`updatedAfter` と併用できる。ページ内の nodes は依然として昇順（最新は末尾）。ページサイズ 50 は API Key ありで動作し、匿名は複雑度上限により 8 以下（`offer_page_size`）。
+- `liveSingleSaleOffers(..., updatedAfter: ISO8601DateTime)` が受理される。scout は `last` / `before` で最新の出品から遡って取得し、`updatedAfter` には永続化した `last_scan_at` と `now - scout_first_lookback_minutes` の遅い方を渡す（`last_scan_at` が欠落・不正なら直近ルックバック）。`limit` や `scan_max_pages` で打ち切る場合は新しい出品を優先して保持し、未読の古い出品が残るときのみ `coverage_partial=True` とする。旧 `resume_cursor` / `resume_updated_after` は無視して次回成功時にクリアし、バックログを次サイクルへ持ち越さない。`last_scan_at` は partial でも毎回成功時に現在時刻で保存する。`fetch_rival_floor` は従来どおり `first` / `after` で進む。
 - 価格 evidence の鮮度は最新成約日時ではなく **取得時刻**（`market_fetch_state` の sales/floor fetch time）で判定する。TTL 超過の古い evidence は EvidenceAgent が黙ってフォールバック利用しない。
 - 在籍シーズン（In-Season）Limited の直販 `TokenPrimaryOffer` の中央値は二次流通中央値の 1.2〜4.6 倍で、直販価格を出口価値には使えない。典型カードは EUR 0.7〜7 程度。
 - 同一選手でも In-Season と Classic の中央値は大きく異なるため、成約・フロアは `(player_slug, rarity, in_season)` 単位で扱う。
 - `marketFeeRateBasisPoints` は `Config` から取得できる。取得できない場合は設定値のフォールバックを使う。
-- Gameweek クエリは `canCompose { value }` を含めて受理される。`liveSingleSaleOffers` は匿名の複雑度上限 500 のためページサイズを 8 以下に抑える。
+- Gameweek クエリは `canCompose { value }` を含めて受理される。`liveSingleSaleOffers` は匿名の複雑度上限 500 のためページサイズを 8 以下に抑える（API Key ありでは 50 で動作確認済み）。
 
 **2026-12-28 時点で実サーバー未検証のこと**
 - **ライブ署名の受理**（Solana / Base の署名が実サーバーで受け入れられるか）。テストベクターとモック API でのみ検証済み。

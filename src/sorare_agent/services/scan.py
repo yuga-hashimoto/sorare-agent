@@ -86,6 +86,5 @@ async def run_scan_pipeline(
         "executions": execution_result["results"],
         "group_summaries": group_summaries,
         "coverage_partial": scout_result.coverage_partial,
-        "resume_cursor": scout_result.resume_cursor,
         "updated_after": scout_result.updated_after,
     }

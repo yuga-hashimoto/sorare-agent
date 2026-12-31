@@ -1,4 +1,4 @@
-"""Scout agent: incremental updatedAfter paging of live single-sale offers."""
+"""Scout agent: newest-first updatedAfter paging of live single-sale offers."""
 
 from __future__ import annotations
 
@@ -18,6 +18,18 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
+def _parse_timestamp(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    text = raw.strip() if isinstance(raw, str) else str(raw).strip()
+    if not text:
+        return None
+    try:
+        return _aware(datetime.fromisoformat(text))
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class ScoutResult:
     listings: list[MarketListing] = field(default_factory=list)
@@ -28,7 +40,6 @@ class ScoutResult:
     pages: int = 0
     updated_after: str | None = None
     coverage_partial: bool = False
-    resume_cursor: str | None = None
     last_scan_at: str | None = None
 
     def groups(self) -> dict[tuple[str, Rarity, bool], list[MarketListing]]:
@@ -60,18 +71,17 @@ class ScoutAgent:
             self.db.set_market_fee_bps(live_fee_bps)
         result = ScoutResult(rates=rates, live_fee_bps=live_fee_bps)
         state = self.db.get_scan_state()
-        resuming = bool(state.get("resume_cursor") and state.get("resume_updated_after"))
-        if resuming:
-            cursor: str | None = str(state["resume_cursor"])
-            updated_after = str(state["resume_updated_after"])
+        lookback = ref - timedelta(minutes=self.config.scout_first_lookback_minutes)
+        stored_last_scan = state.get("last_scan_at")
+        stored_dt = _parse_timestamp(stored_last_scan)
+        if stored_dt is not None and stored_dt >= lookback:
+            updated_after = (
+                stored_last_scan.strip()
+                if isinstance(stored_last_scan, str)
+                else stored_dt.isoformat()
+            )
         else:
-            cursor = None
-            if state.get("last_scan_at"):
-                updated_after = str(state["last_scan_at"])
-            else:
-                updated_after = (
-                    ref - timedelta(minutes=self.config.scout_first_lookback_minutes)
-                ).isoformat()
+            updated_after = lookback.isoformat()
         result.updated_after = updated_after
         page_size = self.config.scan_page_size
         offer_page_size = getattr(client, "offer_page_size", None)
@@ -80,20 +90,31 @@ class ScoutAgent:
                 page_size = int(offer_page_size(min(page_size, max(1, limit))))
             except (TypeError, ValueError):
                 page_size = min(page_size, max(1, limit))
-        has_next = False
-        end_cursor: str | None = None
-        for _ in range(self.config.scan_max_pages):
+        seen_ids: set[str] = set()
+        partial = False
+        cursor: str | None = None
+        max_pages = self.config.scan_max_pages
+        for page_index in range(max_pages):
             variables: dict[str, Any] = {
-                "first": max(1, page_size),
+                "last": max(1, page_size),
                 "sport": self.config.sport,
                 "updatedAfter": updated_after,
             }
             if cursor is not None:
-                variables["after"] = cursor
+                variables["before"] = cursor
             data = await client.execute(LIVE_SINGLE_SALE_OFFERS_QUERY, variables)
             result.pages += 1
             page = (data.get("tokens") or {}).get("liveSingleSaleOffers") or {}
-            for node in page.get("nodes") or []:
+            nodes = list(page.get("nodes") or [])
+            page_info = page.get("pageInfo") or {}
+            has_previous = bool(page_info.get("hasPreviousPage"))
+            start_cursor = (
+                str(page_info["startCursor"]) if page_info.get("startCursor") else None
+            )
+            limit_reached = False
+            # Nodes arrive in ascending order; walk newest to oldest.
+            for node_index in range(len(nodes) - 1, -1, -1):
+                node = nodes[node_index]
                 listing, err = parse_offer_node(
                     node, rarity=rarity, rates=rates, observed_at=ref
                 )
@@ -102,35 +123,38 @@ class ScoutAgent:
                     continue
                 if listing is None:
                     continue
+                if listing.listing_id in seen_ids:
+                    continue
+                seen_ids.add(listing.listing_id)
                 self.db.record_listing(listing)
                 result.listings.append(listing)
                 result.scanned_limited += 1
                 if limit > 0 and result.scanned_limited >= limit:
+                    # Any older node still on this page was left unread.
+                    if node_index > 0:
+                        partial = True
+                    limit_reached = True
                     break
-            page_info = page.get("pageInfo") or {}
-            has_next = bool(page_info.get("hasNextPage"))
-            end_cursor = str(page_info["endCursor"]) if page_info.get("endCursor") else None
-            if not has_next or not end_cursor or (limit > 0 and result.scanned_limited >= limit):
+            if limit_reached:
+                if has_previous:
+                    partial = True
                 break
-            cursor = end_cursor
+            if not has_previous:
+                break
+            if start_cursor is None:
+                partial = True
+                break
+            if page_index + 1 >= max_pages:
+                partial = True
+                break
+            cursor = start_cursor
 
-        if has_next and end_cursor:
-            result.coverage_partial = True
-            result.resume_cursor = end_cursor
-            self.db.save_scan_state(
-                last_scan_at=state.get("last_scan_at"),
-                resume_cursor=end_cursor,
-                resume_updated_after=updated_after,
-                coverage_partial=True,
-            )
-        else:
-            result.coverage_partial = False
-            result.resume_cursor = None
-            result.last_scan_at = ref.isoformat()
-            self.db.save_scan_state(
-                last_scan_at=ref.isoformat(),
-                resume_cursor=None,
-                resume_updated_after=None,
-                coverage_partial=False,
-            )
+        result.coverage_partial = partial
+        result.last_scan_at = ref.isoformat()
+        self.db.save_scan_state(
+            last_scan_at=ref.isoformat(),
+            resume_cursor=None,
+            resume_updated_after=None,
+            coverage_partial=partial,
+        )
         return result

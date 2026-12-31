@@ -26,7 +26,7 @@ Never guess Sorare GraphQL field names, enums, or mutations. Always sync and ver
    - Preserve the 2026-12-28 verified query shapes:
      - `tokenPrices` always sends `from` (without it the server returned at most `first` rows rather than the window).
      - The same root field may appear only once per query, so fetch one `(player, season class)` per request.
-     - `liveSingleSaleOffers(..., updatedAfter: ISO8601DateTime)` is accepted; keep scout incremental paging/resume cursor semantics when editing that query.
+     - `liveSingleSaleOffers(..., updatedAfter: ISO8601DateTime)` is accepted. As verified on 2027-01-01, offers are ascending (`first` gives the oldest), `last: N` returns the newest N, and `pageInfo { hasPreviousPage startCursor }` + `before: startCursor` pages backwards contiguously with `updatedAfter` (nodes inside a page stay ascending, newest last). Keep both query callers working when editing it: scout pages newest-first with `last`/`before` and must never send `first`/`after`; `fetch_rival_floor` keeps paging forward with `first`/`after`. Do not put a default on `$first` (it must not apply when the scout sends `last`), and make sure every caller passes a page size explicitly.
      - `deal { __typename ... on TokenOffer { type } }` is accepted; store the specific `TokenOffer.type` (`SINGLE_SALE_OFFER` / `SINGLE_BUY_OFFER`). Only `SINGLE_SALE_OFFER` is exit-value evidence.
      - Never invent fields; report anything missing instead of guessing.
    - Update `docs/sorare_api_notes.md` with the new SHA-256, date, and verified changes.

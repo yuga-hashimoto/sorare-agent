@@ -669,70 +669,351 @@ async def test_own_floor_taker_fetches_rival_and_rejects_if_none(tmp_path: Path)
     assert db_b.get_open_positions("paper") == []
 
 
-# --- 8. Scout updatedAfter / partial resume ---
+# --- 8. Scout newest-first backward paging / updatedAfter / no resume cursor ---
+
+
+def _scout_page(
+    nodes: list[dict],
+    *,
+    has_previous: bool = False,
+    start_cursor: str | None = None,
+) -> dict:
+    return {
+        "pageInfo": {
+            "hasPreviousPage": has_previous,
+            "startCursor": start_cursor,
+            "hasNextPage": False,
+            "endCursor": None,
+        },
+        "nodes": nodes,
+    }
+
+
+class _ScoutClient:
+    def __init__(self, pages: list[dict] | None = None) -> None:
+        self.pages = list(pages or [])
+        self.calls: list[dict] = []
+
+    async def execute(self, query: str, variables: dict | None = None, max_retries: int = 3):
+        v = dict(variables or {})
+        if "ConfigQuery" in query:
+            return {"config": {"exchangeRate": {"id": "er", "rates": RATES}, "marketFeeRateBasisPoints": 500}}
+        if "LiveSingleSaleOffers" in query:
+            self.calls.append(v)
+            page = self.pages.pop(0) if self.pages else _scout_page([])
+            return {"tokens": {"liveSingleSaleOffers": page}}
+        return {}
 
 
 @pytest.mark.asyncio
-async def test_scout_uses_updated_after_and_resumes_partial_coverage(tmp_path: Path) -> None:
+async def test_scout_reads_newest_first_and_pages_backward(tmp_path: Path) -> None:
+    cfg, db, *_ = _setup(tmp_path, scan_page_size=2, scan_max_pages=2)
+    t0 = utc_now()
+    client = _ScoutClient(
+        [
+            _scout_page(
+                [_offer("a", "p-a", 2.0), _offer("b", "p-b", 3.0)],
+                has_previous=True,
+                start_cursor="start-1",
+            ),
+            _scout_page(
+                [_offer("c", "p-c", 4.0), _offer("d", "p-d", 5.0)],
+                has_previous=False,
+                start_cursor="start-2",
+            ),
+        ]
+    )
+    scout = ScoutAgent(cfg, db)
+    result = await scout.run(client, limit=10, now=t0)
+
+    assert len(client.calls) == 2
+    first, second = client.calls
+    for call in (first, second):
+        assert call["last"] == 2
+        assert "first" not in call
+        assert "after" not in call
+        assert call["updatedAfter"] == (t0 - timedelta(minutes=15)).isoformat()
+    assert "before" not in first
+    assert second["before"] == "start-1"
+    # Nodes arrive ascending within each page; newest-first iteration reverses them.
+    assert [listing.listing_id for listing in result.listings] == ["b", "a", "d", "c"]
+    assert result.scanned_limited == 4
+    assert result.coverage_partial is False
+
+
+@pytest.mark.asyncio
+async def test_scout_updated_after_is_later_of_last_scan_and_lookback(tmp_path: Path) -> None:
+    cfg, db, *_ = _setup(tmp_path)
+    t0 = utc_now()
+    lookback = t0 - timedelta(minutes=15)
+    scout = ScoutAgent(cfg, db)
+
+    # Missing last_scan_at -> now - lookback.
+    client = _ScoutClient()
+    result = await scout.run(client, limit=10, now=t0)
+    assert client.calls[0]["updatedAfter"] == lookback.isoformat()
+    assert result.updated_after == lookback.isoformat()
+
+    # Stored last_scan_at older than lookback -> now - lookback.
+    db.save_scan_state(last_scan_at=(t0 - timedelta(hours=1)).isoformat())
+    client = _ScoutClient()
+    await scout.run(client, limit=10, now=t0)
+    assert client.calls[0]["updatedAfter"] == lookback.isoformat()
+
+    # Stored last_scan_at newer than lookback -> stored timestamp.
+    stored = (t0 - timedelta(minutes=5)).isoformat()
+    db.save_scan_state(last_scan_at=stored)
+    client = _ScoutClient()
+    result = await scout.run(client, limit=10, now=t0)
+    assert client.calls[0]["updatedAfter"] == stored
+    assert result.updated_after == stored
+
+    # Unparseable last_scan_at -> now - lookback.
+    db.save_scan_state(last_scan_at="not-a-timestamp")
+    client = _ScoutClient()
+    await scout.run(client, limit=10, now=t0)
+    assert client.calls[0]["updatedAfter"] == lookback.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_scout_ignores_and_clears_stale_resume_state(tmp_path: Path) -> None:
     cfg, db, *_ = _setup(tmp_path, scan_max_pages=1)
     t0 = utc_now()
+    db.save_scan_state(
+        last_scan_at=(t0 - timedelta(days=3)).isoformat(),
+        resume_cursor="stale-cursor",
+        resume_updated_after=(t0 - timedelta(days=3)).isoformat(),
+        coverage_partial=True,
+    )
+    scout = ScoutAgent(cfg, db)
+    client = _ScoutClient(
+        [_scout_page([_offer("a", "p-a", 2.0)], has_previous=True, start_cursor="s1")]
+    )
+    result = await scout.run(client, limit=10, now=t0)
 
-    class _ScoutClient:
+    assert "before" not in client.calls[0]
+    assert client.calls[0]["updatedAfter"] == (t0 - timedelta(minutes=15)).isoformat()
+    assert not hasattr(result, "resume_cursor")
+
+    state = db.get_scan_state()
+    assert state["last_scan_at"] == t0.isoformat()
+    assert state["resume_cursor"] is None
+    assert state["resume_updated_after"] is None
+    assert state["coverage_partial"] is True
+
+    # The next cycle starts from set time, never from a carried backlog cursor.
+    client2 = _ScoutClient([_scout_page([])])
+    result2 = await scout.run(client2, limit=10, now=t0 + timedelta(minutes=10))
+    assert "before" not in client2.calls[0]
+    assert client2.calls[0]["updatedAfter"] == t0.isoformat()
+    assert result2.coverage_partial is False
+    assert db.get_scan_state()["resume_cursor"] is None
+
+
+@pytest.mark.asyncio
+async def test_scout_limit_keeps_newest_and_marks_partial_when_nodes_skipped(
+    tmp_path: Path,
+) -> None:
+    cfg, db, *_ = _setup(tmp_path, scan_page_size=3, scan_max_pages=2)
+    t0 = utc_now()
+    client = _ScoutClient(
+        [
+            _scout_page(
+                [_offer("old", "p-old", 2.0), _offer("mid", "p-mid", 3.0), _offer("new", "p-new", 4.0)]
+            )
+        ]
+    )
+    result = await ScoutAgent(cfg, db).run(client, limit=2, now=t0)
+
+    assert [listing.listing_id for listing in result.listings] == ["new", "mid"]
+    assert result.scanned_limited == 2
+    assert result.coverage_partial is True
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_scout_limit_reached_at_clean_page_boundary_is_complete(tmp_path: Path) -> None:
+    cfg, db, *_ = _setup(tmp_path, scan_page_size=2, scan_max_pages=2)
+    t0 = utc_now()
+    client = _ScoutClient(
+        [_scout_page([_offer("a", "p-a", 2.0), _offer("b", "p-b", 3.0)])]
+    )
+    result = await ScoutAgent(cfg, db).run(client, limit=2, now=t0)
+
+    assert [listing.listing_id for listing in result.listings] == ["b", "a"]
+    assert result.coverage_partial is False
+
+
+@pytest.mark.asyncio
+async def test_scout_limit_reached_with_previous_page_is_partial(tmp_path: Path) -> None:
+    cfg, db, *_ = _setup(tmp_path, scan_page_size=2, scan_max_pages=3)
+    t0 = utc_now()
+    client = _ScoutClient(
+        [
+            _scout_page(
+                [_offer("a", "p-a", 2.0), _offer("b", "p-b", 3.0)],
+                has_previous=True,
+                start_cursor="s1",
+            )
+        ]
+    )
+    result = await ScoutAgent(cfg, db).run(client, limit=2, now=t0)
+
+    assert [listing.listing_id for listing in result.listings] == ["b", "a"]
+    assert result.coverage_partial is True
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_scout_scan_max_pages_stop_marks_partial_only_when_older_pages_remain(
+    tmp_path: Path,
+) -> None:
+    t0 = utc_now()
+
+    cfg, db, *_ = _setup(tmp_path / "partial", scan_page_size=2, scan_max_pages=1)
+    client = _ScoutClient(
+        [
+            _scout_page(
+                [_offer("a", "p-a", 2.0), _offer("b", "p-b", 3.0)],
+                has_previous=True,
+                start_cursor="s1",
+            )
+        ]
+    )
+    result = await ScoutAgent(cfg, db).run(client, limit=10, now=t0)
+    assert [listing.listing_id for listing in result.listings] == ["b", "a"]
+    assert result.pages == 1
+    assert result.coverage_partial is True
+
+    cfg2, db2, *_ = _setup(tmp_path / "complete", scan_page_size=2, scan_max_pages=1)
+    client2 = _ScoutClient(
+        [_scout_page([_offer("a", "p-a", 2.0), _offer("b", "p-b", 3.0)])]
+    )
+    result2 = await ScoutAgent(cfg2, db2).run(client2, limit=10, now=t0)
+    assert [listing.listing_id for listing in result2.listings] == ["b", "a"]
+    assert result2.coverage_partial is False
+
+
+@pytest.mark.asyncio
+async def test_scout_dedupes_same_listing_across_pages(tmp_path: Path) -> None:
+    cfg, db, *_ = _setup(tmp_path, scan_page_size=2, scan_max_pages=2)
+    t0 = utc_now()
+    duplicate = _offer("dup", "p-dup", 3.0)
+    client = _ScoutClient(
+        [
+            _scout_page(
+                [_offer("a", "p-a", 2.0), duplicate],
+                has_previous=True,
+                start_cursor="s1",
+            ),
+            _scout_page([duplicate, _offer("c", "p-c", 4.0)]),
+        ]
+    )
+    result = await ScoutAgent(cfg, db).run(client, limit=10, now=t0)
+
+    assert [listing.listing_id for listing in result.listings] == ["dup", "a", "c"]
+    assert result.scanned_limited == 3
+
+
+def test_offer_query_has_no_first_default_and_supports_last_before() -> None:
+    query = LIVE_SINGLE_SALE_OFFERS_QUERY
+    assert "$first: Int" in query
+    assert "$first: Int = 8" not in query
+    assert "$last: Int" in query
+    assert "$before: String" in query
+    assert "last: $last" in query
+    assert "before: $before" in query
+    assert "hasPreviousPage" in query
+    assert "startCursor" in query
+    assert "updatedAfter" in query
+
+
+@pytest.mark.asyncio
+async def test_scout_applies_offer_page_size_cap_to_last(tmp_path: Path) -> None:
+    cfg, db, *_ = _setup(tmp_path, scan_page_size=50, scan_max_pages=1)
+    t0 = utc_now()
+
+    class _AnonymousLikeClient(_ScoutClient):
+        def __init__(self) -> None:
+            super().__init__([_scout_page([])])
+            self.requested: list[int] = []
+
+        def offer_page_size(self, requested: int) -> int:
+            self.requested.append(requested)
+            return min(requested, 8)
+
+    client = _AnonymousLikeClient()
+    await ScoutAgent(cfg, db).run(client, limit=60, now=t0)
+    assert client.requested == [50]
+    assert client.calls[0]["last"] == 8
+    assert "first" not in client.calls[0]
+
+
+@pytest.mark.asyncio
+async def test_fetch_rival_floor_still_pages_forward_with_first_after(tmp_path: Path) -> None:
+    from sorare_agent.services.market_evidence import fetch_rival_floor
+
+    cfg, db, *_ = _setup(tmp_path, scan_page_size=2, scan_max_pages=2)
+    t0 = utc_now()
+
+    class _RivalClient:
         def __init__(self) -> None:
             self.calls: list[dict] = []
-            self.page = 0
 
         async def execute(self, query: str, variables: dict | None = None, max_retries: int = 3):
             v = dict(variables or {})
             self.calls.append(v)
-            if "ConfigQuery" in query:
-                return {"config": {"exchangeRate": {"id": "er", "rates": RATES}, "marketFeeRateBasisPoints": 500}}
-            if "LiveSingleSaleOffers" in query:
-                self.page += 1
-                if self.page == 1:
-                    return {
-                        "tokens": {
-                            "liveSingleSaleOffers": {
-                                "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"},
-                                "nodes": [_offer("o1", "p1", 3.0)],
-                            }
-                        }
-                    }
+            if v.get("after") is None:
                 return {
                     "tokens": {
                         "liveSingleSaleOffers": {
-                            "pageInfo": {"hasNextPage": False, "endCursor": None},
-                            "nodes": [_offer("o2", "p2", 4.0)],
+                            "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"},
+                            "nodes": [_offer("r1", "p-r", 5.0)],
                         }
                     }
                 }
-            return {}
+            return {
+                "tokens": {
+                    "liveSingleSaleOffers": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [_offer("r2", "p-r", 3.0)],
+                    }
+                }
+            }
 
-    assert "updatedAfter" in LIVE_SINGLE_SALE_OFFERS_QUERY
-    client = _ScoutClient()
-    scout = ScoutAgent(cfg, db)
-    r1 = await scout.run(client, limit=10, now=t0)
-    assert r1.coverage_partial is True
-    assert r1.resume_cursor == "cursor-1"
-    offer_calls1 = [v for v in client.calls if "first" in v]
-    assert offer_calls1[0].get("updatedAfter") is not None
-    assert offer_calls1[0].get("after") is None
-    expected_first = (t0 - timedelta(minutes=15)).isoformat()
-    assert offer_calls1[0]["updatedAfter"] == expected_first
+    client = _RivalClient()
+    cheapest = await fetch_rival_floor(
+        client,
+        db,
+        cfg,
+        player_slug="p-r",
+        rarity=Rarity.LIMITED,
+        in_season=True,
+        now=t0,
+    )
+    assert cheapest == 3.0
+    assert len(client.calls) == 2
+    assert client.calls[0]["first"] == 2
+    assert "last" not in client.calls[0]
+    assert "after" not in client.calls[0]
+    assert client.calls[1]["first"] == 2
+    assert client.calls[1]["after"] == "cursor-1"
 
-    client.calls.clear()
-    r2 = await scout.run(client, limit=10, now=t0 + timedelta(minutes=30))
-    offer_calls2 = [v for v in client.calls if "first" in v]
-    assert offer_calls2[0].get("after") == "cursor-1"
-    assert offer_calls2[0].get("updatedAfter") == expected_first
-    assert r2.coverage_partial is False
 
-    client.calls.clear()
-    r3 = await scout.run(client, limit=10, now=t0 + timedelta(minutes=60))
-    offer_calls3 = [v for v in client.calls if "first" in v]
-    assert offer_calls3[0].get("after") is None
-    assert offer_calls3[0].get("updatedAfter") == (t0 + timedelta(minutes=30)).isoformat()
-    assert r3.coverage_partial is False
+@pytest.mark.asyncio
+async def test_scan_and_orchestrator_outputs_omit_resume_cursor(tmp_path: Path) -> None:
+    cfg, db, audit, guard, broker, executor = _setup(tmp_path)
+    client = _OwnFloorClient(rival=_offer("rival", "p-owned", 4.9))
+
+    scan_result = await run_scan_pipeline(client, db, cfg, executor, limit=10)  # type: ignore[arg-type]
+    assert "resume_cursor" not in scan_result
+
+    cycle_result = await orchestrator.run_cycle(
+        client, cfg, db, audit, guard, broker, executor, limit=10, dry_run=True
+    )
+    scout_decisions = [d for d in cycle_result["decisions"] if d.get("agent") == "scout"]
+    assert scout_decisions
+    assert "resume_cursor" not in scout_decisions[0]["output"]
 
 
 # --- 9. run-cycle both default ---

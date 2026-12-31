@@ -199,7 +199,6 @@ async def run_cycle(
                     "pages": scout_result.pages,
                     "updated_after": scout_result.updated_after,
                     "coverage_partial": scout_result.coverage_partial,
-                    "resume_cursor": scout_result.resume_cursor,
                     "errors": scout_result.errors,
                 },
                 reason=f"Scanned {scout_result.scanned_limited} Limited offers across {scout_result.pages} page(s)",

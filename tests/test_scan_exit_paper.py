@@ -81,13 +81,18 @@ class _MarketClient:
                 }
             }
         if "LiveSingleSaleOffers" in query:
-            idx = int(variables.get("after") or 0)
+            idx = int(variables.get("before") or 0)
             nodes = self.offers_pages[idx] if idx < len(self.offers_pages) else []
-            has_next = idx + 1 < len(self.offers_pages)
+            has_previous = idx + 1 < len(self.offers_pages)
             return {
                 "tokens": {
                     "liveSingleSaleOffers": {
-                        "pageInfo": {"hasNextPage": has_next, "endCursor": str(idx + 1) if has_next else None},
+                        "pageInfo": {
+                            "hasNextPage": False,
+                            "hasPreviousPage": has_previous,
+                            "startCursor": str(idx + 1) if has_previous else None,
+                            "endCursor": None,
+                        },
                         "nodes": nodes,
                     }
                 }
@@ -152,8 +157,9 @@ async def test_scan_pages_offers_group_fetches_and_buys_only_genuinely_cheap_car
     # bounded pagination: two pages only
     offer_calls = [v for q, v in client.calls if "LiveSingleSaleOffers" in q]
     assert len(offer_calls) == 2
-    assert offer_calls[0].get("after") is None
-    assert offer_calls[1].get("after") == "1"
+    assert all("first" not in v and "after" not in v and v.get("last") for v in offer_calls)
+    assert offer_calls[0].get("before") is None
+    assert offer_calls[1].get("before") == "1"
     # evidence fetched per (player, season class), not per listing
     tp_calls = [v for q, v in client.calls if "PlayerTokenPrices" in q]
     assert len(tp_calls) == 2  # one player group (IN_SEASON + CLASSIC in pipeline helper)
